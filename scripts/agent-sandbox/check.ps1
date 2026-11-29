@@ -259,6 +259,20 @@ foreach ($p in $mustNotWrite.Values) {
     Report ($w -eq 0) ("can't write or delete in $p" + $(if ($w) { ' (has 0x{0:X})' -f $w } else { '' }))
 }
 
+# Microsoft Defender's own folder: nobody can change permissions in it (Tamper
+# Protection), so it carries no deny; proven instead (owner 2026-11-29).
+$def = Get-GlimDefenderProof -Sid $sid
+if ($def.Exists) {
+    if ($def.Bad.Count) { $def.Bad | Select-Object -First 20 | ForEach-Object { Write-Host "      $_" -ForegroundColor Red } }
+    $but = if ($def.Unreadable.Count) { ", not counting $($def.Unreadable.Count) that couldn't be read" } else { '' }
+    Report ($def.Ok -or $def.Locked) $(if ($def.Ok) { "protected by Windows Defender: can't write $GlimDefender, anything in it ($($def.Items) items$but), or anything created there later (Tamper Protection on)" }
+        elseif ($def.Locked) { "can't write $GlimDefender or anything in it (locked by setup; Tamper Protection is off)" }
+        elseif ($def.Bad.Count) { "can't write $GlimDefender or what is created there later ($($def.Bad.Count) problem(s))" }
+        else { "Tamper Protection is on (it is off or unknown, so $GlimDefender may not stay as it is: turn it on, or run setup.ps1 again to lock it)" })
+    foreach ($u in $def.Unreadable) { $script:incomplete = $true }
+    if ($def.Unreadable.Count) { Write-Host "NOT VERIFIED  $($def.Unreadable.Count) item(s) in $GlimDefender couldn't be read, e.g. $(($def.Unreadable | Select-Object -First 3) -join '; ')" -ForegroundColor Yellow }
+}
+
 # Every file and folder inside every locked tree, walked in full (an item
 # with its own allow entry beats the tree's inherited deny).
 Write-Host 'walking every locked tree (about a minute)...' -ForegroundColor DarkGray
