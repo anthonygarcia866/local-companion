@@ -58,20 +58,29 @@ $plain = $null
 $work = 'C:\GlimAgent\work'
 $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 # Runs $code as glim-agent in its work folder; returns its name=value lines.
-function Invoke-AsAgent([string]$code, [int]$seconds) {
+# Only $keys are taken from what it prints, control characters removed and cut
+# to 200 (its output is glim-agent's: it must not be able to draw a fake PASS
+# or overwrite lines). 'error' and 'timeout' come only from this side.
+# -Profile: with its own profile loaded (the smoke test, like a real session);
+# the network attempts run without it.
+function Invoke-AsAgent([string]$code, [int]$seconds, [string[]]$keys, [switch]$Profile_) {
     $meSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $f = Join-Path $work ('.glim-probe-' + [guid]::NewGuid().ToString('N') + '.ps1')
     $out = Join-Path $env:TEMP ('glim-netprobe-' + [guid]::NewGuid().ToString('N') + '.txt')
     $r = @{}
     try {
-        $fs = [IO.File]::Open($f, 'CreateNew', 'Write', 'None'); $fs.Close()
-        # read and run only, for glim-agent: set while empty, then filled
-        $rc = [GlimFs]::SetDaclSddl($f, "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$meSid)(A;;0x1200a9;;;$sid)")
-        if ($rc -ne 0) { throw "couldn't protect the probe (error $rc)" }
-        [IO.File]::WriteAllText($f, $code, (New-Object Text.UTF8Encoding $true))
-        $p = Start-Process -FilePath $psExe -ArgumentList '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $f -Credential $cred -LoadUserProfile -WorkingDirectory $work -WindowStyle Hidden -RedirectStandardOutput $out -PassThru
+        # Created with its final permissions in one step (glim-agent: read and
+        # run), written through that same handle, then read back.
+        $sddl = "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$meSid)(A;;0x1200a9;;;$sid)"
+        $acl = New-Object Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm($sddl)
+        $fs = New-Object IO.FileStream ($f, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::None, $acl)
+        try { $by = (New-Object Text.UTF8Encoding $true).GetPreamble() + [Text.Encoding]::UTF8.GetBytes($code); $fs.Write($by, 0, $by.Length) } finally { $fs.Close() }
+        $why = [GlimFs]::SameFile($f, $sddl, [string[]]@('S-1-5-32-544', $meSid))
+        if ($why) { throw "the probe file isn't as written ($why)" }
+        $sp = @{}; if ($Profile_) { $sp.LoadUserProfile = $true }
+        $p = Start-Process -FilePath $psExe -ArgumentList '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $f -Credential $cred @sp -WorkingDirectory $work -WindowStyle Hidden -RedirectStandardOutput $out -PassThru
         if (-not $p.WaitForExit($seconds * 1000)) { try { $p.Kill() } catch { }; $r['timeout'] = "after $seconds s" }
-        foreach ($line in @(Get-Content -LiteralPath $out -ErrorAction SilentlyContinue)) { $k, $v = $line -split '=', 2; if ($v) { $r[$k] = $v } }
+        foreach ($line in @(Get-Content -LiteralPath $out -ErrorAction SilentlyContinue)) { $k, $v = $line -split '=', 2; if ($v -and $keys -contains $k) { $v = $v -replace '[^ -~]', '?'; $r[$k] = $v.Substring(0, [Math]::Min(200, $v.Length)) } }
     } catch { $r['error'] = $_.Exception.Message }
     finally { Remove-Item -LiteralPath $f, $out -Force -ErrorAction SilentlyContinue }
     $r
@@ -119,7 +128,7 @@ $px = "http://127.0.0.1:$Port"
 $probeScript = @"
 `$ErrorActionPreference = 'Continue'
 function C([string]`$name, [string[]]`$a) {
-    `$o = & '$curl' -s -o NUL --max-time 12 -w '%{http_code}:%{http_connect}' @a 2>`$null
+    `$o = & '$curl' -q -s -o NUL --max-time 12 -w '%{http_code}:%{http_connect}' @a 2>`$null
     "`$name=`${LASTEXITCODE}:`$o"
 }
 C 'direct-example' @('--noproxy', '*', 'https://example.com/')
@@ -130,7 +139,7 @@ C 'proxy-example' @('-x', '$px', '--proxytunnel', 'https://example.com/')
 C 'proxy-github' @('-x', '$px', '--proxytunnel', 'https://api.github.com/zen')
 C 'proxy-anthropic' @('-x', '$px', '--proxytunnel', 'https://api.anthropic.com/')
 if ('$git') {
-    `$env:GIT_TERMINAL_PROMPT = '0'
+    `$env:GIT_TERMINAL_PROMPT = '0'; `$env:GIT_CONFIG_GLOBAL = 'NUL'
     `$r = & '$git' -c http.proxy=$px ls-remote https://github.com/anthonygarcia866/local-companion HEAD 2>`$null
     "git=`${LASTEXITCODE}:`$(([string]`$r).Length -gt 40)"
 } else { 'git=none' }
@@ -167,11 +176,11 @@ $res = @{}; $smoke = @{}; $reached = $false
 try {
     if (-not $SmokeOnly) {
         Write-Host "  running the network attempts as $AgentName (about a minute)..."
-        $res = Invoke-AsAgent $probeScript 240
+        $res = Invoke-AsAgent $probeScript 240 @('direct-example', 'direct-ip', 'direct-github', 'direct-loopback', 'proxy-example', 'proxy-github', 'proxy-anthropic', 'git', 'dns')
         $reached = $listener.Pending()
     }
     Write-Host "  running the tools as $AgentName in $work..."
-    $smoke = Invoke-AsAgent $smokeScript 180
+    $smoke = Invoke-AsAgent $smokeScript 180 @('who', 'cwd', 'claude', 'git', 'node', 'ls-remote', 'file') -Profile_
 } finally {
     $listener.Stop()
     if ($started) { Stop-Process -Id $started.Id -Force -ErrorAction SilentlyContinue }
