@@ -9787,16 +9787,16 @@
    "ru": "Запуск…",
    "id": "Memulai…"
   },
-  "Keeps Claude Code's remote control running for the folders below, so you can reach this PC's Claude Code from your phone or claude.ai. Each one starts when Glim starts, in a terminal window you can see, and starts again if it stops. Nothing else is ever run.": {
-   "zh-Hans": "让下列文件夹的 Claude Code 远程控制保持运行，这样你可以从手机或 claude.ai 使用这台电脑上的 Claude Code。每个都会在 Glim 启动时在一个可见的终端窗口中启动，停止后会再次启动。不会运行其他任何东西。",
-   "hi": "नीचे दिए फ़ोल्डरों के लिए Claude Code का रिमोट कंट्रोल चालू रखता है, ताकि आप अपने फ़ोन या claude.ai से इस PC के Claude Code तक पहुँच सकें। हर एक Glim के शुरू होने पर एक दिखने वाली टर्मिनल विंडो में शुरू होता है, और रुकने पर फिर शुरू होता है। इसके अलावा कुछ भी नहीं चलाया जाता।",
-   "es": "Mantiene en marcha el control remoto de Claude Code para las carpetas de abajo, para que puedas usar el Claude Code de este PC desde tu teléfono o claude.ai. Cada uno se inicia cuando se inicia Glim, en una ventana de terminal visible, y vuelve a iniciarse si se detiene. Nunca se ejecuta nada más.",
-   "ar": "يُبقي التحكم عن بُعد في Claude Code قيد التشغيل للمجلدات أدناه، لتصل إلى Claude Code على هذا الجهاز من هاتفك أو من claude.ai. يبدأ كل واحد عند بدء Glim في نافذة طرفية مرئية، ويبدأ مجددًا إذا توقف. لا يُشغَّل أي شيء آخر أبدًا.",
-   "fr": "Garde le contrôle à distance de Claude Code actif pour les dossiers ci-dessous, pour joindre le Claude Code de ce PC depuis votre téléphone ou claude.ai. Chacun démarre avec Glim, dans une fenêtre de terminal visible, et redémarre s'il s'arrête. Rien d'autre n'est jamais lancé.",
-   "bn": "নিচের ফোল্ডারগুলোর জন্য Claude Code-এর রিমোট কন্ট্রোল চালু রাখে, যাতে আপনি ফোন বা claude.ai থেকে এই PC-র Claude Code ব্যবহার করতে পারেন। প্রতিটি Glim চালু হলে একটি দৃশ্যমান টার্মিনাল উইন্ডোতে শুরু হয়, আর থেমে গেলে আবার শুরু হয়। এর বাইরে কিছুই চালানো হয় না।",
-   "pt-BR": "Mantém o controle remoto do Claude Code rodando para as pastas abaixo, para você acessar o Claude Code deste PC pelo celular ou pelo claude.ai. Cada um começa quando o Glim começa, numa janela de terminal visível, e começa de novo se parar. Nada além disso é executado.",
-   "ru": "Держит удалённое управление Claude Code запущенным для папок ниже, чтобы вы могли пользоваться Claude Code этого ПК с телефона или claude.ai. Каждое запускается вместе с Glim в видимом окне терминала и перезапускается, если остановится. Ничего другого никогда не запускается.",
-   "id": "Menjaga remote control Claude Code tetap berjalan untuk folder di bawah, agar kamu bisa memakai Claude Code di PC ini dari ponsel atau claude.ai. Masing-masing dimulai saat Glim mulai, di jendela terminal yang terlihat, dan dimulai lagi kalau berhenti. Tidak ada yang lain yang dijalankan."
+  "Keeps Claude Code's remote control running for the folders below, so you can reach this PC's Claude Code from your phone or claude.ai. Each one starts when Glim starts, in the background with no window, and starts again if it stops. Nothing else is ever run.": {
+   "zh-Hans": "让下列文件夹的 Claude Code 远程控制保持运行，这样你可以从手机或 claude.ai 使用这台电脑上的 Claude Code。每个都会在 Glim 启动时在后台启动（没有窗口），停止后会再次启动。不会运行其他任何东西。",
+   "hi": "नीचे दिए फ़ोल्डरों के लिए Claude Code का रिमोट कंट्रोल चालू रखता है, ताकि आप अपने फ़ोन या claude.ai से इस PC के Claude Code तक पहुँच सकें। हर एक Glim के शुरू होने पर बिना किसी विंडो के बैकग्राउंड में शुरू होता है, और रुकने पर फिर शुरू होता है। इसके अलावा कुछ भी नहीं चलाया जाता।",
+   "es": "Mantiene en marcha el control remoto de Claude Code para las carpetas de abajo, para que puedas usar el Claude Code de este PC desde tu teléfono o claude.ai. Cada uno se inicia cuando se inicia Glim, en segundo plano, sin ventana, y vuelve a iniciarse si se detiene. Nunca se ejecuta nada más.",
+   "ar": "يُبقي التحكم عن بُعد في Claude Code قيد التشغيل للمجلدات أدناه، لتصل إلى Claude Code على هذا الجهاز من هاتفك أو من claude.ai. يبدأ كل واحد عند بدء Glim في الخلفية دون أي نافذة، ويبدأ مجددًا إذا توقف. لا يُشغَّل أي شيء آخر أبدًا.",
+   "fr": "Garde le contrôle à distance de Claude Code actif pour les dossiers ci-dessous, pour joindre le Claude Code de ce PC depuis votre téléphone ou claude.ai. Chacun démarre avec Glim, en arrière-plan, sans fenêtre, et redémarre s'il s'arrête. Rien d'autre n'est jamais lancé.",
+   "bn": "নিচের ফোল্ডারগুলোর জন্য Claude Code-এর রিমোট কন্ট্রোল চালু রাখে, যাতে আপনি ফোন বা claude.ai থেকে এই PC-র Claude Code ব্যবহার করতে পারেন। প্রতিটি Glim চালু হলে কোনো উইন্ডো ছাড়াই পটভূমিতে শুরু হয়, আর থেমে গেলে আবার শুরু হয়। এর বাইরে কিছুই চালানো হয় না।",
+   "pt-BR": "Mantém o controle remoto do Claude Code rodando para as pastas abaixo, para você acessar o Claude Code deste PC pelo celular ou pelo claude.ai. Cada um começa quando o Glim começa, em segundo plano, sem janela, e começa de novo se parar. Nada além disso é executado.",
+   "ru": "Держит удалённое управление Claude Code запущенным для папок ниже, чтобы вы могли пользоваться Claude Code этого ПК с телефона или claude.ai. Каждое запускается вместе с Glim в фоне, без окна и перезапускается, если остановится. Ничего другого никогда не запускается.",
+   "id": "Menjaga remote control Claude Code tetap berjalan untuk folder di bawah, agar kamu bisa memakai Claude Code di PC ini dari ponsel atau claude.ai. Masing-masing dimulai saat Glim mulai, di latar belakang tanpa jendela, dan dimulai lagi kalau berhenti. Tidak ada yang lain yang dijalankan."
   },
   "Keep Claude Code reachable?": {
    "zh-Hans": "让 Claude Code 保持可访问？",
@@ -10182,6 +10182,50 @@
    "pt-BR": "Código QR do código {code}",
    "ru": "QR-код для кода {code}",
    "id": "Kode QR untuk kode {code}"
+  },
+  "Activity watch (7 days)": {
+   "zh-Hans": "活动记录（7 天）",
+   "hi": "गतिविधि निगरानी (7 दिन)",
+   "es": "Registro de actividad (7 días)",
+   "ar": "مراقبة النشاط (7 أيام)",
+   "fr": "Journal d'activité (7 jours)",
+   "bn": "কার্যকলাপ নজরদারি (7 দিন)",
+   "pt-BR": "Registro de atividade (7 dias)",
+   "ru": "Журнал активности (7 дней)",
+   "id": "Pantauan aktivitas (7 hari)"
+  },
+  "On this PC only, logs each new terminal, PowerShell, Word or Outlook process (what started it and its command line, passwords and keys masked) and each window that comes to the front (its app and title). Nothing you type. Turns itself off after 7 days.": {
+   "zh-Hans": "仅在这台电脑上记录：每个新的终端、PowerShell、Word 或 Outlook 进程（由什么启动及其命令行，密码和密钥会被遮盖），以及每个切到前台的窗口（其应用和标题）。不记录你输入的任何内容。7 天后自动关闭。",
+   "hi": "सिर्फ़ इसी PC पर, हर नई टर्मिनल, PowerShell, Word या Outlook प्रोसेस (उसे किसने शुरू किया और उसकी कमांड लाइन, पासवर्ड और कुंजियाँ छिपाकर) और सामने आने वाली हर विंडो (उसका ऐप और शीर्षक) लॉग करता है। आप जो टाइप करते हैं, वह नहीं। 7 दिन बाद अपने आप बंद हो जाता है।",
+   "es": "Solo en este PC, registra cada nuevo proceso de terminal, PowerShell, Word u Outlook (qué lo inició y su línea de comandos, con contraseñas y claves ocultas) y cada ventana que pasa al frente (su app y su título). Nada de lo que escribes. Se apaga solo a los 7 días.",
+   "ar": "على هذا الجهاز فقط، يسجّل كل عملية جديدة للطرفية أو PowerShell أو Word أو Outlook (ما الذي شغّلها وسطر أوامرها، مع إخفاء كلمات المرور والمفاتيح) وكل نافذة تنتقل إلى الواجهة (تطبيقها وعنوانها). لا شيء مما تكتبه. يتوقف من تلقاء نفسه بعد 7 أيام.",
+   "fr": "Sur ce PC uniquement, consigne chaque nouveau processus de terminal, PowerShell, Word ou Outlook (ce qui l'a lancé et sa ligne de commande, mots de passe et clés masqués) et chaque fenêtre qui passe au premier plan (son application et son titre). Rien de ce que vous tapez. S'arrête tout seul au bout de 7 jours.",
+   "bn": "শুধু এই PC-তে, প্রতিটি নতুন টার্মিনাল, PowerShell, Word বা Outlook প্রসেস (কে এটি চালু করল এবং এর কমান্ড লাইন, পাসওয়ার্ড ও কী লুকিয়ে) এবং সামনে আসা প্রতিটি উইন্ডো (এর অ্যাপ ও শিরোনাম) লগ করে। আপনি যা টাইপ করেন তা নয়। 7 দিন পরে নিজে থেকেই বন্ধ হয়ে যায়।",
+   "pt-BR": "Só neste PC, registra cada novo processo de terminal, PowerShell, Word ou Outlook (o que o iniciou e sua linha de comando, com senhas e chaves ocultas) e cada janela que vem para a frente (o app e o título). Nada do que você digita. Desliga sozinho após 7 dias.",
+   "ru": "Только на этом ПК записывает каждый новый процесс терминала, PowerShell, Word или Outlook (что его запустило и его командную строку, пароли и ключи скрыты) и каждое окно, вышедшее на передний план (его приложение и заголовок). Ничего из того, что вы вводите. Само выключается через 7 дней.",
+   "id": "Hanya di PC ini, mencatat setiap proses terminal, PowerShell, Word, atau Outlook yang baru (apa yang memulainya dan baris perintahnya, dengan kata sandi dan kunci disamarkan) dan setiap jendela yang muncul di depan (aplikasi dan judulnya). Tidak ada yang kamu ketik. Mati sendiri setelah 7 hari."
+  },
+  "Show the log": {
+   "zh-Hans": "显示日志",
+   "hi": "लॉग दिखाएँ",
+   "es": "Mostrar el registro",
+   "ar": "إظهار السجل",
+   "fr": "Afficher le journal",
+   "bn": "লগ দেখান",
+   "pt-BR": "Mostrar o registro",
+   "ru": "Показать журнал",
+   "id": "Tampilkan log"
+  },
+  "On until {time}.": {
+   "zh-Hans": "开启至 {time}。",
+   "hi": "{time} तक चालू।",
+   "es": "Activo hasta {time}.",
+   "ar": "مفعّل حتى {time}.",
+   "fr": "Actif jusqu'à {time}.",
+   "bn": "{time} পর্যন্ত চালু।",
+   "pt-BR": "Ativo até {time}.",
+   "ru": "Включено до {time}.",
+   "id": "Aktif sampai {time}."
   }
  }
 }

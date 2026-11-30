@@ -66,7 +66,7 @@ try {
     $u = Get-LocalUser -Name $AgentName -ErrorAction SilentlyContinue
     if (-not $u) { Fail "$AgentName doesn't exist (run setup.ps1)"; Finish }
     $sid = $u.SID.Value
-    if (-not $u.Enabled) { Fail "$AgentName is disabled: a setup.ps1 run stopped part way (run it again)" }
+    if (-not $u.Enabled) { Fail "$AgentName is disabled: a setup.ps1 run stopped part way (run it again with -EnableAgent)" }
     $saved = Get-ItemProperty -Path 'HKCU:\Software\Glim\AgentSandbox' -ErrorAction SilentlyContinue
     if (-not $saved -or -not ($saved.PSObject.Properties.Name -contains 'Sid') -or $saved.Sid -ne $sid) { Fail "$AgentName isn't the account setup.ps1 recorded (run setup.ps1)" }
     $adsi = [ADSI]"WinNT://$env:COMPUTERNAME/$AgentName,user"

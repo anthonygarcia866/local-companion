@@ -35,7 +35,8 @@
 param(
     [switch]$DryRun,
     [switch]$RotatePassword,
-    [int]$ProxyPort = 47643
+    [int]$ProxyPort = 47643,
+    [switch]$EnableAgent   # enable glim-agent at the end even if it was disabled before this run
 )
 
 $ErrorActionPreference = 'Stop'
@@ -156,7 +157,11 @@ $agentStopped = $false
 $wasEnabled = $false
 $ub = Get-LocalUser -Name $AgentName -ErrorAction SilentlyContinue
 if ($ub) {
-    $wasEnabled = [bool]$ub.Enabled   # review 4: an account you disabled stays disabled
+    # An account that is disabled when setup starts stays disabled (you may
+    # have meant it) unless you say -EnableAgent: needed after a run that
+    # stopped part way, which leaves it disabled.
+    $wasEnabled = [bool]$ub.Enabled -or $EnableAgent
+    if (-not $wasEnabled) { Write-Host "  note: $AgentName is disabled and will stay so; if an earlier setup run stopped part way, run this with -EnableAgent instead" -ForegroundColor Yellow }
     Step "1b. Stop $AgentName while its sandbox is built (enabled again at the end, only if everything passes)"
     Act "disable $AgentName and stop every process it runs" {
         Disable-LocalUser -Name $AgentName
@@ -352,6 +357,20 @@ if ($GlimLinkFindings.Count) {
 }
 $lockFailed = New-Object System.Collections.Generic.List[string]
 function Add-LockFailed([string]$x) { if (-not $lockFailed.Contains($x)) { $lockFailed.Add($x) } }
+# AddDeny, but an item that isn't there any more (Windows error 2 or 3) is
+# tried again and then let go: deleted since it was found, so there is nothing
+# to lock (owner 2026-11-29). Returns -9 for that; the caller goes again, and the
+# walks that follow check what's there then.
+function Lock-Item([string]$p, [uint32]$need, [bool]$inherit) {
+    $rc = 0
+    for ($n = 0; $n -lt 3; $n++) {
+        $rc = [GlimFs]::AddDeny($p, $agentSid, $need, $inherit)
+        if (-not [GlimFs]::Gone($rc)) { return $rc }
+        Start-Sleep -Milliseconds 100
+    }
+    if ([GlimFs]::Exists($p) -eq 0) { return -9 }
+    $rc
+}
 function Get-LockWhy([int]$rc) {
     switch ($rc) {
         -2 { 'a file with more than one hard link: its other names may be anywhere, so it is never changed' }
@@ -372,8 +391,10 @@ foreach ($t in $targets) {
         # only (owner and flags unchanged, nothing passed down); the walk below
         # then gives each item inside that glim-agent can still write its own.
         $sidNow = (Get-LocalUser -Name $AgentName).SID.Value
-        $rc = [GlimFs]::AddDeny($t.Path, $sidNow, [uint32]$need, $isTree)
-        if ($rc -ne 0 -or -not [GlimFs]::HasDeny($t.Path, $sidNow, [uint32]$need, $isTree)) {
+        if ($sidNow -ne $agentSid) { throw "$AgentName's SID changed during the run; run setup.ps1 again" }
+        $rc = Lock-Item $t.Path ([uint32]$need) $isTree
+        if ($rc -eq -9) { Write-Host "    gone since the list was made: $($t.Path)" }
+        elseif ($rc -ne 0 -or -not [GlimFs]::HasDeny($t.Path, $sidNow, [uint32]$need, $isTree)) {
             Add-LockFailed "$($t.Path) ($(Get-LockWhy $rc))"
             Write-Host "    NOT LOCKED: $($t.Path) ($(Get-LockWhy $rc)); carrying on with the rest" -ForegroundColor Red
         }
@@ -392,15 +413,30 @@ elseif ($agentSid) {
     # created in it later (a service's new file would otherwise be writable).
     Write-Host '  checking: every folder in the locked trees passes the deny on...'
     $nd = 0
+    $defSkipped = 0
+    $def = Get-GlimDefenderProof -Sid $agentSid
+    # Repeated while a folder found was gone when its turn came (it may have
+    # been renamed): the last pass must find nothing gone, or it's reported.
+    for ($np = 0; $np -lt 3; $np++) {
+    $gone = @()
     foreach ($t in $targets) {
         if ($t.Scope -ne 'tree') { continue }
         $need = if ($t.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
         $r = [GlimFs]::Walk($t.Path, 'nodeny', [string[]]@($agentSid), [uint32]$need, $null)
+        # Folders that kept changing: not done, so another pass (review L-3).
+        # (Ones that can't be read at all: the access walk below reports them.)
+        $gone += @($r.Unlistable | Where-Object { $_ -match 'kept changing|while it was checked|can''t tell where' })
         foreach ($h in $r.Hits) {
-            $rc = [GlimFs]::AddDeny($h, $agentSid, [uint32]$need, $true)
-            if ($rc -eq 0) { $nd++ } else { Add-LockFailed "$h ($(Get-LockWhy $rc))" }
+            # Microsoft Defender's folder: Tamper Protection refuses any change,
+            # so it is proven safe instead (below, again after the last walk).
+            if ($def.Ok -and (Test-GlimUnder $h $GlimDefender)) { $defSkipped++; continue }
+            $rc = Lock-Item $h ([uint32]$need) $true
+            if ($rc -eq 0) { $nd++ } elseif ($rc -eq -9) { $gone += $h } else { Add-LockFailed "$h ($(Get-LockWhy $rc))" }
         }
     }
+    if (-not $gone.Count) { break }
+    }
+    if ($gone.Count) { Add-LockFailed "$($gone.Count) folder(s) kept disappearing or changing while they were locked, e.g. $($gone[0])" }
     if ($nd) { Write-Host "  gave $nd folder(s) inside an inheritable deny" }
     Write-Host '  checking: walking every locked tree (about a minute)...'
     $v = Get-GlimStillWritable -Sid $agentSid -Targets $targets
@@ -416,11 +452,35 @@ elseif ($agentSid) {
             $need = if ($own -and $own.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
             # The item's own attributes, a link never followed (review LOW).
             $isDir = [GlimFs]::IsRealDir($p)   # read literally, never a link (review 3 L-7)
-            $rc = [GlimFs]::AddDeny($p, $agentSid, [uint32]$need, $isDir)
-            if ($rc -ne 0) { Add-LockFailed "$p ($(Get-LockWhy $rc))" }
+            $rc = Lock-Item $p ([uint32]$need) $isDir
+            if ($rc -ne 0 -and $rc -ne -9) { Add-LockFailed "$p ($(Get-LockWhy $rc))" }
         }
         Write-Host '  verifying: walking every locked tree again...'
         $v = Get-GlimStillWritable -Sid $agentSid -Targets $targets
+    }
+    # The Defender folder's proof, taken last: what counts is what's there now.
+    if ($def.Exists) {
+        $def = Get-GlimDefenderProof -Sid $agentSid
+        if ($def.Ok) { Write-Host "  protected by Windows Defender: $GlimDefender ($defSkipped folder(s) inside it can't take a deny; Tamper Protection is on; $($def.Items) item(s) judged$(if ($def.Unreadable.Count) { ", not counting $($def.Unreadable.Count) that couldn't be read" }): $AgentName can't write any of them, nor what inherits its permissions there later)" }
+        elseif ($def.Bad.Count) { $def.Bad | Select-Object -First 20 | ForEach-Object { Add-LockFailed "$_ (in Windows Defender's folder)" } }
+        elseif ($defSkipped) { Add-LockFailed "$GlimDefender (Tamper Protection went off during this run: run setup.ps1 again)" }
+        if ($def.Unreadable.Count) { Write-Warning "  $($def.Unreadable.Count) item(s) in $GlimDefender couldn't be read, so they are NOT proven (check.ps1 stays INCOMPLETE), e.g. $(($def.Unreadable | Select-Object -First 3) -join '; ')" }
+    }
+    # Last: a target deleted and made again during the run has no deny of its
+    # own, and a folder that appeared in a tree after the lock pass may pass
+    # none on (review L-1).
+    foreach ($t in $targets) {
+        $need = if ($t.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
+        if ($t.Scope -eq 'tree') {
+            $fw = [GlimFs]::Walk($t.Path, 'nodeny', [string[]]@($agentSid), [uint32]$need, $null)
+            foreach ($u in @($fw.Unlistable | Where-Object { $_ -match 'kept changing|while it was checked|can''t tell where' })) { Add-LockFailed "$u (last lock check not finished)" }
+            foreach ($h in $fw.Hits) {
+                if (Test-GlimUnder $h $GlimDefender) { if ($def.Ok) { continue } }
+                if ([GlimFs]::Exists($h) -ne 0 -and -not ($lockFailed | Where-Object { $_.StartsWith("$h (") })) { Add-LockFailed "$h (no deny that its new items would get, at the end of the run)" }
+            }
+        }
+        if ($lockFailed | Where-Object { $_.StartsWith("$($t.Path) (") }) { continue }   # listed already
+        if ([GlimFs]::Exists($t.Path) -ne 0 -and -not [GlimFs]::HasDeny($t.Path, $agentSid, [uint32]$need, $t.Scope -eq 'tree')) { Add-LockFailed "$($t.Path) (no deny on it at the end of the run)" }
     }
     if ($lockFailed.Count) { $lockFailed | ForEach-Object { Write-Host "  NOT LOCKED: $_" -ForegroundColor Red } }
     if ($v.Unreadable.Count) { Write-Warning ("  $($v.Unreadable.Count) item(s) couldn't be read or listed (NOT verified), e.g. " + (($v.Unreadable | Select-Object -First 5) -join '; ')) }
@@ -523,6 +583,6 @@ else {
 Write-Host ''
 # Everything passed: glim-agent may run again (step 1b stopped it).
 if (-not $DryRun -and $agentStopped -and $wasEnabled) { Act "enable $AgentName again" { Enable-LocalUser -Name $AgentName } }
-elseif (-not $DryRun -and $agentStopped) { Write-Host "  $AgentName stays disabled (it was disabled before this run)" }
+elseif (-not $DryRun -and $agentStopped) { Write-Host "  $AgentName stays disabled (it was disabled before this run; enable it with: setup.ps1 -EnableAgent)" }
 if ($DryRun) { Write-Host 'Dry run: nothing was changed.' -ForegroundColor Yellow }
 else { Write-Host 'Done. Next: scripts\agent-sandbox\check.ps1, then scripts\agent-sandbox\net-check.ps1 (no UAC needed for either).' -ForegroundColor Green }

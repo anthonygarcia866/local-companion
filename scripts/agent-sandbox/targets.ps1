@@ -223,6 +223,8 @@ function Get-GlimStillWritable([string]$Sid, $Targets) {
                 $seen[$k] = $true
                 $e = 0
                 $sd = [GlimFs]::ReadSd($t.Path, [ref]$e)
+                for ($n = 0; $null -eq $sd -and [GlimFs]::Gone($e) -and $n -lt 3; $n++) { Start-Sleep -Milliseconds 50; $sd = [GlimFs]::ReadSd($t.Path, [ref]$e) }
+                if ($null -eq $sd -and [GlimFs]::Gone($e)) { continue }   # deleted since the list was made: nothing there
                 if ($null -eq $sd) { $unreadable.Add("$($t.Path) (error $e)") }
                 elseif ($checker.Granted($sd) -band $mask) { $writable.Add($t.Path) }
             }
@@ -230,11 +232,11 @@ function Get-GlimStillWritable([string]$Sid, $Targets) {
                 $r = [GlimFs]::Walk($t.Path, 'access', $null, [uint32]$mask, $checker)
                 foreach ($h in $r.Hits) { if (-not $seen.ContainsKey($h.ToLowerInvariant())) { $seen[$h.ToLowerInvariant()] = $true; $writable.Add($h) } }
                 foreach ($u in $r.Unreadable) { $unreadable.Add($u) }
-                foreach ($u in $r.Unlistable) { $unreadable.Add("$u (couldn't list its contents)") }
+                foreach ($u in $r.Unlistable) { $unreadable.Add("$u (not checked in full)") }
             }
         }
     } finally { $checker.Dispose() }
-    foreach ($d in $GlimUnlistable) { $x = "$d (couldn't list its contents)"; if (-not $unreadable.Contains($x)) { $unreadable.Add($x) } }
+    foreach ($d in $GlimUnlistable) { $x = "$d (not checked in full)"; if (-not $unreadable.Contains($x)) { $unreadable.Add($x) } }
     @{ Writable = @($writable | Sort-Object -Unique); Unreadable = @($unreadable | Sort-Object -Unique) }
 }
 
@@ -292,6 +294,61 @@ function Get-GlimToolsProblems {
         if ($acts.Count -ne 1 -or $acts[0].LocalName -ne 'Exec' -or [string]$acts[0].Command -ne $ps -or [string]$acts[0].Arguments -ne "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$dir\update.ps1`"") { $bad.Add('the update task runs something else') }
     } catch { $bad.Add("the update task can't be read ($($_.Exception.Message.Trim()))") }
     , $bad.ToArray()
+}
+
+# ── Microsoft Defender's own folder (owner 2026-11-29) ──────────────────────
+# With Tamper Protection on, nobody (elevated administrators included) may
+# change permissions in it, so setup can't put glim-agent's deny there. They
+# CAN be read, so instead of trusting that, its safety is PROVEN: glim-agent's
+# real access (AuthZ) to every item in it that can be read, what it would get
+# on a file or folder that inherits its permissions from each folder there
+# later, and that it can't replace the folder from its parent. (Not covered:
+# something Defender itself gives other permissions, or moves in; the next
+# check sees it.) Only this exact folder; never a link; owner SYSTEM,
+# Administrators or TrustedInstaller.
+$GlimDefender = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Microsoft\Windows Defender'
+function Test-GlimTamperProtection { try { (Get-MpComputerStatus -ErrorAction Stop).IsTamperProtected -eq $true } catch { $false } }
+
+# @{ Exists; Tamper; Bad (what isn't safe); Unreadable (couldn't be judged);
+# Items; Ok }: Ok only with Tamper Protection on and nothing bad. Unreadable
+# items are neither: callers report them as NOT verified.
+function Get-GlimDefenderProof([string]$Sid, [string]$Root = $GlimDefender, [switch]$AssumeTamper) {
+    $bad = New-Object System.Collections.Generic.List[string]
+    $unread = New-Object System.Collections.Generic.List[string]
+    $items = 0
+    $there = [GlimFs]::Exists($Root) -ne 0
+    $tamper = if ($AssumeTamper) { $true } else { Test-GlimTamperProtection }   # -AssumeTamper: tests on scratch folders
+    if ($there) {
+        $chk = New-Object GlimAuthz+Checker $Sid
+        try {
+            if (-not [GlimFs]::IsRealDir($Root)) { $bad.Add("$Root is not a real folder") }
+            foreach ($p in @((Split-Path $Root -Parent), $Root)) {
+                $e = 0; $sd = [GlimFs]::ReadSd($p, [ref]$e)
+                if ($null -eq $sd) { $bad.Add("$p couldn't be read (error $e): not proven"); continue }
+                $g = $chk.Granted($sd) -band $GlimWrite
+                if ($g) { $bad.Add(('{0}: 0x{1:X}' -f $p, $g)) }
+                if ($p -eq $Root) {
+                    $o = (New-Object Security.AccessControl.RawSecurityDescriptor ($sd, 0)).Owner
+                    $okOwners = 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+                    if (-not $AssumeTamper -and (-not $o -or $okOwners -notcontains $o.Value)) { $bad.Add("$Root is owned by $(if ($o) { $o.Value } else { 'nobody' })") }
+                    $later = [GlimFs]::NewChildAccess($sd, $chk) -band $GlimWrite
+                    if ($later) { $bad.Add(('{0}: new items 0x{1:X}' -f $p, $later)) }
+                }
+            }
+            if ([GlimFs]::IsRealDir($Root)) {
+                $r = [GlimFs]::Walk($Root, 'proof', $null, [uint32]$GlimWrite, $chk)
+                $items = $r.Items
+                for ($i = 0; $i -lt $r.Hits.Count; $i++) { $bad.Add("$($r.Hits[$i]): $($r.Details[$i])") }
+                foreach ($u in $r.Unreadable) { $unread.Add($u) }
+                foreach ($u in $r.Unlistable) { $unread.Add("$u (not checked in full)") }
+                if ($items -eq 0 -and $unread.Count) { $bad.Add("nothing in $Root could be judged: not proven") }
+            }
+        } finally { $chk.Dispose() }
+    }
+    [pscustomobject]@{ Exists = $there; Tamper = $tamper; Bad = @($bad); Unreadable = @($unread); Items = $items
+        # Tamper Protection off: then setup can lock it like any tree; did it?
+        Locked = ($there -and -not $tamper -and $bad.Count -eq 0 -and [GlimFs]::HasInheritableDeny($Root, $Sid, [uint32]0xD0156) -and $(if ($there) { $lw = [GlimFs]::Walk($Root, 'nodeny', [string[]]@($Sid), [uint32]0xD0156, $null); $lw.Hits.Count + $lw.Unlistable.Count + $lw.Unreadable.Count -eq 0 } else { $false }))
+        Ok = ($there -and $tamper -and $bad.Count -eq 0) }
 }
 
 function Get-GlimLockTargets([string]$OwnerProfile, [switch]$Quick, [string]$AgentSid = '') {
