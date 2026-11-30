@@ -238,6 +238,62 @@ function Get-GlimStillWritable([string]$Sid, $Targets) {
     @{ Writable = @($writable | Sort-Object -Unique); Unreadable = @($unreadable | Sort-Object -Unique) }
 }
 
+# Can only SYSTEM, Administrators or TrustedInstaller change what this security
+# descriptor protects (owner + every allow entry; inherit-only ones count)?
+# "" = yes, else who else can.
+function Get-GlimOtherWriters([byte[]]$Sd) {
+    $adm = 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    $r = New-Object Security.AccessControl.RawSecurityDescriptor ($Sd, 0)
+    $bad = @()
+    if (-not $r.Owner -or $adm -notcontains $r.Owner.Value) { $bad += "owner $(if ($r.Owner) { $r.Owner.Value } else { 'nobody' })" }
+    if (-not $r.DiscretionaryAcl) { $bad += 'no DACL' }
+    else {
+        foreach ($a in $r.DiscretionaryAcl) {
+            if ($a -isnot [Security.AccessControl.QualifiedAce]) { $bad += 'an entry of an unknown kind'; continue }
+            if ($a.AceQualifier -ne 'AccessAllowed' -or $adm -contains $a.SecurityIdentifier.Value) { continue }
+            if (([int64]$a.AccessMask -band 0x500D0156)) { $bad += ('{0}: 0x{1:X}' -f $a.SecurityIdentifier.Value, $a.AccessMask) }
+        }
+    }
+    $bad -join '; '
+}
+
+# glim-agent's tools folder and its update task (tools.ps1): everything that
+# isn't as it must be (empty = fine). Elevated: all of it; else what can be read.
+function Get-GlimToolsProblems {
+    $dir = Join-Path $env:ProgramW6432 'GlimAgentTools'
+    $bad = New-Object System.Collections.Generic.List[string]
+    if (-not [GlimFs]::IsRealDir($dir)) { $bad.Add("$dir is not a real folder"); return , $bad.ToArray() }
+    $own = [string[]]@('S-1-5-18', 'S-1-5-32-544')
+    $w = [GlimFs]::SameDir($dir, 'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)', $own); if ($w) { $bad.Add("$dir`: $w") }
+    $items = @("$dir\staging") + @(Get-ChildItem -LiteralPath $dir -Force | ForEach-Object FullName | Where-Object { $_ -ne "$dir\staging" })
+    foreach ($n in 'update.ps1') { if (-not (Test-Path -LiteralPath "$dir\$n")) { $bad.Add("$dir\$n is missing") } }
+    foreach ($p in $items) {
+        $e = 0; $sd = [GlimFs]::ReadSd($p, [ref]$e)
+        if ($null -eq $sd) { $bad.Add("$p can't be read (error $e; run elevated)"); continue }
+        if ([GlimFs]::IsLink($p)) { $bad.Add("$p is a link") }
+        $o = Get-GlimOtherWriters $sd; if ($o) { $bad.Add("$p can be changed by: $o") }
+    }
+    $tf = Join-Path $env:SystemRoot 'System32\Tasks\Glim\GlimAgentTools update'
+    foreach ($p in (Split-Path $tf -Parent), $tf) {
+        $e = 0; $sd = [GlimFs]::ReadSd($p, [ref]$e)
+        if ($null -eq $sd) { $bad.Add("$p can't be read (error $e; run elevated)"); continue }
+        $o = Get-GlimOtherWriters $sd; if ($o) { $bad.Add("$p can be changed by: $o") }
+    }
+    try {
+        $svc = New-Object -ComObject Schedule.Service; $svc.Connect()
+        $t = $svc.GetFolder('\Glim').GetTask('GlimAgentTools update')
+        $rs = New-Object Security.AccessControl.RawSecurityDescriptor $t.GetSecurityDescriptor(5)   # owner, DACL
+        $b = New-Object byte[] $rs.BinaryLength; $rs.GetBinaryForm($b, 0)
+        $o = Get-GlimOtherWriters $b; if ($o) { $bad.Add("the update task can be changed by: $o") }
+        $x = [xml]$t.Xml
+        $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        if ([string]$x.Task.Principals.Principal.UserId -ne 'S-1-5-18') { $bad.Add('the update task does not run as SYSTEM') }
+        $acts = @($x.Task.Actions.ChildNodes)
+        if ($acts.Count -ne 1 -or $acts[0].LocalName -ne 'Exec' -or [string]$acts[0].Command -ne $ps -or [string]$acts[0].Arguments -ne "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$dir\update.ps1`"") { $bad.Add('the update task runs something else') }
+    } catch { $bad.Add("the update task can't be read ($($_.Exception.Message.Trim()))") }
+    , $bad.ToArray()
+}
+
 function Get-GlimLockTargets([string]$OwnerProfile, [switch]$Quick, [string]$AgentSid = '') {
     $out = [ordered]@{}
     function Add-Target([string]$p, [string]$scope, [string]$why, [string]$deny = 'write') {

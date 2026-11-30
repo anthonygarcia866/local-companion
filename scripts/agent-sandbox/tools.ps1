@@ -7,7 +7,7 @@
 # Makes the folder (SYSTEM, Administrators full; Users read and run), a staging
 # folder in it (SYSTEM, Administrators only), installs tools-update.ps1 there,
 # and registers the task \Glim\GlimAgentTools update (as SYSTEM, no trigger,
-# 5 minutes at most): only SYSTEM and Administrators may change it, and the
+# no input, 20 minutes at most; it downloads from Anthropic, tools-update.ps1): only SYSTEM and Administrators may change it, and the
 # owner may read and start it. Then runs it once. Safe to run again.
 # PATH isn't touched (a machine PATH entry would shadow the owner's own claude):
 # sandbox sessions put the folder on glim-agent's PATH themselves.
@@ -33,8 +33,6 @@ if ($Remove) {
     return
 }
 
-$src = Join-Path $env:APPDATA 'npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe'
-if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "your claude.exe isn't at $src" }
 $dirSddl = 'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
 $stSddl = 'D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 $owners = [string[]]@('S-1-5-18', 'S-1-5-32-544')
@@ -44,24 +42,23 @@ foreach ($p in @(@($dir, $dirSddl), @($staging, $stSddl))) {
     elseif ($why -eq 'missing') { Act "create $($p[0])" { $rc = [GlimFs]::CreateDirSddl($p[0], "O:BA$($p[1])"); if ($rc -ne 0) { throw "couldn't create $($p[0]) (error $rc)" } } }
     else { throw "$($p[0]) exists but isn't as this script makes it ($why). Run tools.ps1 -Remove first." }
 }
-$q = { param($x) $x.Replace("'", "''") }
 Act "install $dir\update.ps1" {
-    $code = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'tools-update.ps1')).Replace('__SRC__', (& $q $src)).Replace('__DIR__', (& $q $dir))
+    $code = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'tools-update.ps1')).Replace('__SID__', $id.User.Value).Replace('__DIR__', $dir.Replace("'", "''"))
     [IO.File]::WriteAllText((Join-Path $dir 'update.ps1'), $code, (New-Object Text.UTF8Encoding $true))
 }
 Act "register the task $taskFolder\$taskName (as SYSTEM; you may start it, not change it)" {
     $sddl = "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;$($id.User.Value))"
     try { $folder = $svc.GetFolder($taskFolder) } catch { $folder = $svc.GetFolder('\').CreateFolder('Glim', 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)') }
     $d = $svc.NewTask(0)
-    $d.RegistrationInfo.Description = 'Copies the owner''s signed claude.exe to C:\Program Files\GlimAgentTools for glim-agent (local-companion, scripts/agent-sandbox).'
+    $d.RegistrationInfo.Description = 'Downloads Anthropic''s signed claude.exe to C:\Program Files\GlimAgentTools for glim-agent (local-companion, scripts/agent-sandbox).'
     $d.Principal.UserId = 'S-1-5-18'; $d.Principal.LogonType = 5; $d.Principal.RunLevel = 1
-    $d.Settings.ExecutionTimeLimit = 'PT5M'; $d.Settings.MultipleInstances = 2; $d.Settings.AllowDemandStart = $true
+    $d.Settings.ExecutionTimeLimit = 'PT20M'; $d.Settings.MultipleInstances = 2; $d.Settings.AllowDemandStart = $true
     $d.Settings.DisallowStartIfOnBatteries = $false; $d.Settings.StopIfGoingOnBatteries = $false
     $a = $d.Actions.Create(0)
     $a.Path = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $a.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$dir\update.ps1`""
     $a.WorkingDirectory = $dir
-    [void]$folder.RegisterTaskDefinition($taskName, $d, 6, $null, $null, 5, $sddl)
+    [void]$folder.RegisterTaskDefinition($taskName, $d, 0x16, $null, $null, 5, $sddl)   # create or update; exactly these permissions, none added
 }
 if (-not $DryRun) {
     & (Join-Path $PSScriptRoot 'tools-run.ps1')
