@@ -67,6 +67,9 @@ if (Test-Path 'C:\GlimAgent') {
     Act 'delete C:\GlimAgent (rd /s /q)' { cmd /c rd /s /q 'C:\GlimAgent'; if (Test-Path 'C:\GlimAgent') { throw 'C:\GlimAgent is still there' } }
 }
 
+# Its tools folder and the task that updates it (tools.ps1).
+Act 'remove its tools folder and update task (tools.ps1 -Remove)' { & (Join-Path $PSScriptRoot 'tools.ps1') -Remove }
+
 # ── 3. Lift the protections ─────────────────────────────────────────────────
 if ($Sid) {
     function Test-ExplicitDeny([string]$p) {

@@ -150,6 +150,8 @@ $smokeScript = @"
 `$ErrorActionPreference = 'Continue'
 "who=`$([Environment]::UserName)"
 "cwd=`$((Get-Location).Path)"
+`$env:Path = '$(Join-Path $env:ProgramW6432 'GlimAgentTools');' + `$env:Path   # as a sandbox session does
+`$env:DISABLE_AUTOUPDATER = '1'
 function Tool([string]`$key, [string]`$name, [string[]]`$a) {
     `$c = Get-Command `$name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not `$c) { "`$key=FAIL not found on its PATH"; return }
