@@ -466,7 +466,9 @@ elseif ($agentSid) {
     foreach ($t in $targets) {
         $need = if ($t.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
         if ($t.Scope -eq 'tree') {
-            foreach ($h in [GlimFs]::Walk($t.Path, 'nodeny', [string[]]@($agentSid), [uint32]$need, $null).Hits) {
+            $fw = [GlimFs]::Walk($t.Path, 'nodeny', [string[]]@($agentSid), [uint32]$need, $null)
+            foreach ($u in @($fw.Unlistable | Where-Object { $_ -match 'kept changing|while it was checked|can''t tell where' })) { Add-LockFailed "$u (last lock check not finished)" }
+            foreach ($h in $fw.Hits) {
                 if (Test-GlimUnder $h $GlimDefender) { if ($def.Ok) { continue } }
                 if ([GlimFs]::Exists($h) -ne 0 -and -not ($lockFailed | Where-Object { $_.StartsWith("$h (") })) { Add-LockFailed "$h (no deny that its new items would get, at the end of the run)" }
             }

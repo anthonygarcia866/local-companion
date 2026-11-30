@@ -230,11 +230,14 @@ public static class GlimFs {
     // The object's owner, group and DACL, read from the object itself (a
     // link: the link's own, never its target's). null + error code on failure
     // (32 = in use with no sharing: nobody, glim-agent included, can open it).
-    public static byte[] ReadSd(string path, out int error) {
-        error = 0;
+    public static byte[] ReadSd(string path, out int error) { long id; return ReadSd(path, out error, out id); }
+    // The same, with the file id from the same handle (0 if it can't be had).
+    static byte[] ReadSd(string path, out int error, out long id) {
+        error = 0; id = 0;
         IntPtr h = CreateFileW(Raw(path), READ_CONTROL, 7, IntPtr.Zero, 3, BACKUP | REPARSE, IntPtr.Zero);
         if (h == BAD) { error = Marshal.GetLastWin32Error(); return null; }
         try {
+            BHFI fi; if (GetFileInformationByHandle(h, out fi)) id = ((long)fi.IdxHi << 32) | fi.IdxLo;
             IntPtr o, g, d, sa, sd;
             uint rc = GetSecurityInfo(h, 1, 7, out o, out g, out d, out sa, out sd);
             if (rc != 0) { error = (int)rc; return null; }
@@ -542,10 +545,13 @@ public static class GlimFs {
 
     // The entries of a folder, listed by handle (backup semantics). null +
     // error code if it can't be listed.
-    public static List<Entry> List(string dir, out int error) {
-        error = 0;
+    public static List<Entry> List(string dir, out int error) { long id; return List(dir, out error, out id); }
+    // The same, with the folder's own id from the handle it was listed through.
+    static List<Entry> List(string dir, out int error, out long id) {
+        error = 0; id = 0;
         IntPtr h = CreateFileW(Raw(dir), LIST | SYNC, 7, IntPtr.Zero, 3, BACKUP | REPARSE, IntPtr.Zero);
         if (h == BAD) { error = Marshal.GetLastWin32Error(); return null; }
+        BHFI fi; if (GetFileInformationByHandle(h, out fi)) id = ((long)fi.IdxHi << 32) | fi.IdxLo;
         var outv = new List<Entry>();
         IntPtr buf = Marshal.AllocHGlobal(65536);
         try {
@@ -691,7 +697,9 @@ public static class GlimFs {
         public void Judge(string dir) {
             var seen = new HashSet<string>(StringComparer.Ordinal);
             for (int pass = 0; pass < Passes; pass++) {
-                int err; var kids = List(dir, out err);
+                int err; long did, was; var kids = List(dir, out err, out did);
+                // Listed, but not the folder whose permissions were judged.
+                if (kids != null && Dirs.TryGetValue(dir, out was) && did != was) { Res.Vanished++; Lost[was] = dir; Missing(dir); return; }
                 if (kids == null) {
                     if (!Gone(err) || dir == Root) { if (Hit.Add("L" + dir)) Res.Unlistable.Add(dir + " (error " + err + ")"); return; }
                     long id;
@@ -708,8 +716,9 @@ public static class GlimFs {
                         if (had != k.Id) { Stale.Add(k.Path); Churn.Add(dir); }   // another folder under that name now
                         continue;
                     }
-                    int e2; byte[] sd = ReadSd(k.Path, out e2);
-                    if (sd == null && Gone(e2)) {
+                    int e2; long kid; byte[] sd = ReadSd(k.Path, out e2, out kid);
+                    // Not there, or another item under that name by now.
+                    if ((sd == null && Gone(e2)) || (sd != null && kid != k.Id)) {
                         Res.Vanished++; seen.Remove(k.Path); lost = true; Lost[k.Id] = k.Path;
                         if (Exists(dir) == 0) { Missing(dir); return; }
                         continue;
@@ -751,7 +760,7 @@ public static class GlimFs {
                     if (vol != BAD) PathOfId(vol, l.Key, out now, out e);
                     if (e == 2 || e == 3 || e == 87) continue;                       // no such file any more: deleted
                     if (e != 0 || now == null) { if (last) Say(l.Value, "vanished; can't tell where it went (error " + e + ")"); else still[l.Key] = l.Value; continue; }
-                    if (now.IndexOf(@"\$Extend\$Deleted\", StringComparison.OrdinalIgnoreCase) >= 0) continue;   // deleted, still open somewhere
+                    if (now == "") continue;   // deleted, still open somewhere
                     string r = Root.EndsWith("\\") ? Root : Root + "\\";
                     if (!now.StartsWith(r, StringComparison.OrdinalIgnoreCase)) { Say(l.Value, "moved to " + now + " while it was checked"); continue; }
                     // Under the root: in the spelling this walk uses for it.
@@ -789,6 +798,11 @@ public static class GlimFs {
         IntPtr h = OpenFileById(vol, ref d, 0x80, 7, IntPtr.Zero, BACKUP | REPARSE);
         if (h == BAD) { error = Marshal.GetLastWin32Error(); return false; }
         try {
+            // Deleted but still open somewhere: no name left, or going.
+            IntPtr st = Marshal.AllocHGlobal(24);   // FILE_STANDARD_INFO: sizes (16), NumberOfLinks, DeletePending, Directory
+            try {
+                if (GetFileInformationByHandleEx(h, 1, st, 24) && (Marshal.ReadInt32(st, 16) == 0 || Marshal.ReadByte(st, 20) != 0)) { path = ""; return true; }
+            } finally { Marshal.FreeHGlobal(st); }
             var sb = new System.Text.StringBuilder(32768);
             uint n = GetFinalPathNameByHandleW(h, sb, 32768, 0);
             if (n == 0 || n >= 32768) { error = n == 0 ? Marshal.GetLastWin32Error() : 122; return false; }
