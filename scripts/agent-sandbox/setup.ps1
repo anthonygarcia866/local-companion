@@ -151,18 +151,13 @@ $agentStopped = $false
 $wasEnabled = $false
 $ub = Get-LocalUser -Name $AgentName -ErrorAction SilentlyContinue
 if ($ub) {
-    # An account YOU disabled stays disabled (review 4), but one an earlier
-    # setup run disabled and never got to enable again (it stopped part way)
-    # is enabled by the run that passes: step 1b marks it in your HKCU first.
-    $markKey = 'HKCU:\Software\Glim\AgentSandbox'
-    $mark = Get-ItemProperty -Path $markKey -Name StoppedBySetup -ErrorAction SilentlyContinue
-    $wasEnabled = [bool]$ub.Enabled -or $EnableAgent -or ($mark -and $mark.StoppedBySetup -eq $ub.SID.Value)
+    # An account that is disabled when setup starts stays disabled (you may
+    # have meant it) unless you say -EnableAgent: needed after a run that
+    # stopped part way, which leaves it disabled.
+    $wasEnabled = [bool]$ub.Enabled -or $EnableAgent
+    if (-not $wasEnabled) { Write-Host "  note: $AgentName is disabled and will stay so; if an earlier setup run stopped part way, run this with -EnableAgent instead" -ForegroundColor Yellow }
     Step "1b. Stop $AgentName while its sandbox is built (enabled again at the end, only if everything passes)"
     Act "disable $AgentName and stop every process it runs" {
-        if ($wasEnabled) {
-            if (-not (Test-Path $markKey)) { New-Item -Path $markKey -Force | Out-Null }
-            New-ItemProperty -Path $markKey -Name StoppedBySetup -Value $ub.SID.Value -PropertyType String -Force | Out-Null
-        }
         Disable-LocalUser -Name $AgentName
         # Two independent ways, so a process whose owner can't be read isn't
         # silently missed (security review 2026-11-26): its owner (GetOwner),
@@ -414,6 +409,10 @@ elseif ($agentSid) {
     $nd = 0
     $defSkipped = 0
     $def = Get-GlimDefenderProof -Sid $agentSid
+    # Repeated while a folder found was gone when its turn came (it may have
+    # been renamed): the last pass must find nothing gone, or it's reported.
+    for ($np = 0; $np -lt 3; $np++) {
+    $gone = @()
     foreach ($t in $targets) {
         if ($t.Scope -ne 'tree') { continue }
         $need = if ($t.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
@@ -423,9 +422,12 @@ elseif ($agentSid) {
             # so it is proven safe instead (below, again after the last walk).
             if ($def.Ok -and (Test-GlimUnder $h $GlimDefender)) { $defSkipped++; continue }
             $rc = Lock-Item $h ([uint32]$need) $true
-            if ($rc -eq 0) { $nd++ } elseif ($rc -ne -9) { Add-LockFailed "$h ($(Get-LockWhy $rc))" }
+            if ($rc -eq 0) { $nd++ } elseif ($rc -eq -9) { $gone += $h } else { Add-LockFailed "$h ($(Get-LockWhy $rc))" }
         }
     }
+    if (-not $gone.Count) { break }
+    }
+    if ($gone.Count) { Add-LockFailed "$($gone.Count) folder(s) kept disappearing while they were locked, e.g. $($gone[0])" }
     if ($nd) { Write-Host "  gave $nd folder(s) inside an inheritable deny" }
     Write-Host '  checking: walking every locked tree (about a minute)...'
     $v = Get-GlimStillWritable -Sid $agentSid -Targets $targets
@@ -450,10 +452,15 @@ elseif ($agentSid) {
     # The Defender folder's proof, taken last: what counts is what's there now.
     if ($def.Exists) {
         $def = Get-GlimDefenderProof -Sid $agentSid
-        if ($def.Ok) { Write-Host "  protected by Windows Defender: $GlimDefender ($defSkipped folder(s) inside it can't take a deny; Tamper Protection is on; $($def.Items) item(s) checked$(if ($def.Unreadable.Count) { ", not counting $($def.Unreadable.Count) that couldn't be read" }): $AgentName can't write any of them, nor anything created there later)" }
+        if ($def.Ok) { Write-Host "  protected by Windows Defender: $GlimDefender ($defSkipped folder(s) inside it can't take a deny; Tamper Protection is on; $($def.Items) item(s) judged$(if ($def.Unreadable.Count) { ", not counting $($def.Unreadable.Count) that couldn't be read" }): $AgentName can't write any of them, nor what inherits its permissions there later)" }
         elseif ($def.Bad.Count) { $def.Bad | Select-Object -First 20 | ForEach-Object { Add-LockFailed "$_ (in Windows Defender's folder)" } }
         elseif ($defSkipped) { Add-LockFailed "$GlimDefender (Tamper Protection went off during this run: run setup.ps1 again)" }
         if ($def.Unreadable.Count) { Write-Warning "  $($def.Unreadable.Count) item(s) in $GlimDefender couldn't be read, so they are NOT proven (check.ps1 stays INCOMPLETE), e.g. $(($def.Unreadable | Select-Object -First 3) -join '; ')" }
+    }
+    # A target deleted and made again during the run has no deny of its own.
+    foreach ($t in $targets) {
+        $need = if ($t.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
+        if ([GlimFs]::Exists($t.Path) -ne 0 -and -not [GlimFs]::HasDeny($t.Path, $agentSid, [uint32]$need, $t.Scope -eq 'tree')) { Add-LockFailed "$($t.Path) (no deny on it at the end of the run)" }
     }
     if ($lockFailed.Count) { $lockFailed | ForEach-Object { Write-Host "  NOT LOCKED: $_" -ForegroundColor Red } }
     if ($v.Unreadable.Count) { Write-Warning ("  $($v.Unreadable.Count) item(s) couldn't be read or listed (NOT verified), e.g. " + (($v.Unreadable | Select-Object -First 5) -join '; ')) }
@@ -479,7 +486,7 @@ if ($agentSid -and $isAdmin) {
 
 Write-Host ''
 # Everything passed: glim-agent may run again (step 1b stopped it).
-if (-not $DryRun -and $agentStopped -and $wasEnabled) { Act "enable $AgentName again" { Enable-LocalUser -Name $AgentName; Remove-ItemProperty -Path $markKey -Name StoppedBySetup -ErrorAction SilentlyContinue } }
-elseif (-not $DryRun -and $agentStopped) { Write-Host "  $AgentName stays disabled (it was disabled before this run)" }
+if (-not $DryRun -and $agentStopped -and $wasEnabled) { Act "enable $AgentName again" { Enable-LocalUser -Name $AgentName } }
+elseif (-not $DryRun -and $agentStopped) { Write-Host "  $AgentName stays disabled (it was disabled before this run; enable it with: setup.ps1 -EnableAgent)" }
 if ($DryRun) { Write-Host 'Dry run: nothing was changed.' -ForegroundColor Yellow }
 else { Write-Host 'Done. Next: scripts\agent-sandbox\check.ps1 (no UAC needed).' -ForegroundColor Green }

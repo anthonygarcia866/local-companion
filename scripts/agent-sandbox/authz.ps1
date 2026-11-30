@@ -618,7 +618,7 @@ public static class GlimFs {
         public List<string> Unreadable = new List<string>();
         public List<string> Unlistable = new List<string>();
         public List<string> Links = new List<string>();        // links met (not entered)
-        public long Vanished;                                  // deleted during the walk, after retries
+        public long Vanished;                                  // "not found" answers along the way (retried; see Walk)
         public long Items;
     }
 
@@ -627,83 +627,98 @@ public static class GlimFs {
     // allow giving one of `sids` a bit of `mask`. Mode "access": a hit is an
     // item `checker` gets a bit of `mask` on. Mode "nodeny": a hit is a real
     // folder with no deny for sids[0] covering `mask` that its new items inherit.
+    // Items deleted or renamed while it walks (errors 2, 3) are not "couldn't
+    // be read" (owner 2026-11-29) and never just dropped (review 2026-11-29):
+    // the folder they were in (or, if that's gone too, the nearest one still
+    // there) is walked again after the rest, up to Rounds times, which finds
+    // what came in their place. Still changing after that: reported.
     public static WalkResult Walk(string root, string mode, string[] sids, uint mask, GlimAuthz.Checker checker) {
         var res = new WalkResult();
+        var dirs = new HashSet<string>(StringComparer.Ordinal);   // folders queued already
+        var hit = new HashSet<string>(StringComparer.Ordinal);    // hits, unreadable: each once
         var q = new Queue<string>(); q.Enqueue(root);
-        var dirs = new HashSet<string>(StringComparer.Ordinal);      // folders judged (and queued) already
-        var again = new Dictionary<string, int>(StringComparer.Ordinal);
-        while (q.Count > 0) {
-            string dir = q.Dequeue(); int err;
-            var kids = List(dir, out err);
-            for (int t = 0; kids == null && Gone(err) && t < Tries; t++) { System.Threading.Thread.Sleep(50); kids = List(dir, out err); }
-            if (kids == null) {
-                // Deleted while we walked (owner 2026-11-29): nothing is there
-                // any more. It may have been RENAMED in its parent, so that is
-                // listed again (folders already judged are skipped). The root
-                // gone, one that still opens, or too many times: reported.
-                string up = dir != root ? dir.Substring(0, dir.LastIndexOf('\\')) : null;
-                int n = 0; if (up != null) again.TryGetValue(up, out n);
-                if (Gone(err) && up != null && Exists(dir) == 0 && n < Tries) { res.Vanished++; again[up] = n + 1; dirs.Remove(dir); q.Enqueue(up.Length < root.Length ? root : up); }
-                else res.Unlistable.Add(dir + " (error " + err + ")");
-                continue;
+        for (int round = 0; ; round++) {
+            var churn = new HashSet<string>(StringComparer.Ordinal);
+            while (q.Count > 0) Judge(q.Dequeue(), root, round == 0, mode, sids, mask, checker, res, dirs, hit, q, churn);
+            if (churn.Count == 0) return res;
+            if (round == Rounds) {
+                foreach (var d in churn) if (hit.Add("L" + d)) res.Unlistable.Add(d + " (kept changing while it was checked)");
+                return res;
             }
-            // An item that vanished mid-walk may have been renamed within the
-            // folder, so the folder is listed again and new names are judged.
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            for (int pass = 0; kids != null && pass <= Tries; pass++) {
+            System.Threading.Thread.Sleep(200);
+            // Folders below one another are judged on their own: each once.
+            foreach (var d in churn) q.Enqueue(d);
+        }
+    }
+    const int Rounds = 3, Passes = 5;
+
+    static void Judge(string dir, string root, bool first, string mode, string[] sids, uint mask, GlimAuthz.Checker checker,
+                      WalkResult res, HashSet<string> dirs, HashSet<string> hit, Queue<string> q, HashSet<string> churn) {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int pass = 0; pass < Passes; pass++) {
+            int err; var kids = List(dir, out err);
+            if (kids == null) {
+                // The root, or a folder that still opens: couldn't be listed.
+                // Gone: judge the nearest folder above that's still there.
+                if (Gone(err) && Exists(dir) == 1) { res.Vanished++; churn.Add(dir); return; }   // back already: again later
+                if (!Gone(err) || dir == root || Exists(dir) != 0) { if (hit.Add("L" + dir)) res.Unlistable.Add(dir + " (error " + err + ")"); return; }
+                res.Vanished++; dirs.Remove(dir);
+                string up = dir;
+                do { up = up.Substring(0, up.LastIndexOf('\\')); dirs.Remove(up); } while (up.Length > root.Length && Exists(up) == 0);
+                churn.Add(up.Length < root.Length ? root : up);
+                return;
+            }
             bool lost = false;
             foreach (var k in kids) {
                 if (!seen.Add(k.Path)) continue;
-                if (k.Dir && !k.Link && !dirs.Add(k.Path)) continue;
-                res.Items++;
+                bool real = k.Dir && !k.Link;
+                if (real && dirs.Contains(k.Path)) continue;   // judged in an earlier round
                 int e2; byte[] sd = ReadSd(k.Path, out e2);
-                for (int t = 0; sd == null && Gone(e2) && t < Tries; t++) { System.Threading.Thread.Sleep(50); sd = ReadSd(k.Path, out e2); }
-                // Not there any more: list again. Still LISTED but never there
-                // on the last pass: reported, never dropped.
-                if (sd == null && Gone(e2) && pass < Tries) { res.Vanished++; lost = true; seen.Remove(k.Path); dirs.Remove(k.Path); continue; }
-                if (sd == null) { res.Unreadable.Add(k.Path + " (error " + e2 + ")"); }
-                else if (mode == "proof") {
+                if (sd == null && Gone(e2)) {
+                    res.Vanished++; seen.Remove(k.Path); lost = true;
+                    if (Exists(dir) == 0) break;               // the whole folder went: no point asking item by item
+                    continue;
+                }
+                if (real) { dirs.Add(k.Path); q.Enqueue(k.Path); }
+                if (k.Link && hit.Add("K" + k.Path)) res.Links.Add(k.Path);
+                if (sd == null) { if (hit.Add("U" + k.Path)) res.Unreadable.Add(k.Path + " (error " + e2 + ")"); continue; }
+                if (first || real) res.Items++;                // judged (a file judged again isn't counted again)
+                string why = "";
+                if (mode == "proof") {
                     // what `checker` gets on it now, and (a real folder) on a
                     // file or folder created in it later
                     uint now = checker.Granted(sd) & mask;
-                    uint later = (k.Dir && !k.Link) ? NewChildAccess(sd, checker) & mask : 0;
-                    if ((now | later) != 0) { res.Hits.Add(k.Path); res.Details.Add("now 0x" + now.ToString("X") + ", new items 0x" + later.ToString("X")); res.HitIsDir.Add(k.Dir && !k.Link); }
-                }
-                else if (mode == "nodeny") {
+                    uint later = real ? NewChildAccess(sd, checker) & mask : 0;
+                    if ((now | later) != 0) why = "now 0x" + now.ToString("X") + ", new items 0x" + later.ToString("X");
+                } else if (mode == "nodeny") {
                     // a real folder that new items inside wouldn't get a deny from
-                    if (k.Dir && !k.Link && !InhDeny(sd, sids[0], mask)) { res.Hits.Add(k.Path); res.Details.Add("no inheritable deny"); res.HitIsDir.Add(true); }
-                }
-                else if (mode == "explicit") {
-                    string d = ExplicitGrant(sd, sids, mask);
-                    if (d.Length > 0) { res.Hits.Add(k.Path); res.Details.Add(d); res.HitIsDir.Add(k.Dir && !k.Link); }
+                    if (real && !InhDeny(sd, sids[0], mask)) why = "no inheritable deny";
+                } else if (mode == "explicit") {
+                    why = ExplicitGrant(sd, sids, mask);
                 } else {
                     uint g = checker.Granted(sd);
-                    if ((g & mask) != 0) { res.Hits.Add(k.Path); res.Details.Add("0x" + (g & mask).ToString("X")); res.HitIsDir.Add(k.Dir && !k.Link); }
+                    if ((g & mask) != 0) why = "0x" + (g & mask).ToString("X");
                 }
-                if (k.Link) res.Links.Add(k.Path);
-                if (k.Dir && !k.Link) q.Enqueue(k.Path);
+                if (why.Length > 0 && hit.Add("H" + k.Path)) { res.Hits.Add(k.Path); res.Details.Add(why); res.HitIsDir.Add(real); }
             }
-            if (!lost) break;
-            // Listed again for what came in its place. Gone now = deleted.
-            kids = List(dir, out err);
-            if (kids == null && !Gone(err)) res.Unlistable.Add(dir + " (error " + err + ")");
-            }
+            if (!lost) return;       // a listing with nothing missing: settled
         }
-        return res;
+        churn.Add(dir);              // listed Passes times, something missing each time: again later
     }
 
     // "Not found": the file (2) or a folder on the way to it (3).
-    const int Tries = 3;
     public static bool Gone(int e) { return e == 2 || e == 3; }
 
     // What `checker` would get on a file or folder created in a folder with
     // descriptor `sd` (both, OR'd), by a service that takes the inherited
     // permissions: its inheritable entries as Windows hands them down, generic
-    // rights mapped to file rights, owner SYSTEM. CREATOR OWNER / GROUP become
-    // the creator, who is never the one checked (it can't create there: its own
-    // access to the folder is checked separately). Entries of kinds not handled
-    // exactly count against: conditional or object allows as plain allows,
-    // conditional or object denies as nothing. No inheritable entry = the
+    // rights mapped to file rights, owner SYSTEM. CREATOR OWNER becomes the
+    // creator, who is never the one checked (it can't create there: its own
+    // access to the folder is checked separately); CREATOR GROUP becomes the
+    // creator's group, which the one checked may share (a local account's is
+    // None, 513): counted as everyone. Entries not handled exactly count
+    // against: conditional or object allows as plain allows; conditional or
+    // object denies, and denies that stop one level down, as nothing. No inheritable entry = the
     // creator's own default permissions (a service's: SYSTEM, Administrators).
     public static uint NewChildAccess(byte[] sd, GlimAuthz.Checker checker) {
         var r = new RawSecurityDescriptor(sd, 0);
@@ -716,7 +731,10 @@ public static class GlimFs {
                 if ((a.AceFlags & want) == 0) continue;
                 var q = a as QualifiedAce;
                 if (q == null) return 0xFFFFFFFF;   // a kind we can't read: not proven
-                if (q.SecurityIdentifier.Value == "S-1-3-0" || q.SecurityIdentifier.Value == "S-1-3-1") continue;
+                if (q.SecurityIdentifier.Value == "S-1-3-0") continue;
+                var who = q.SecurityIdentifier;
+                if (who.Value == "S-1-3-1") { if (q.AceQualifier == AceQualifier.AccessDenied) continue; who = new SecurityIdentifier("S-1-1-0"); }
+                if (q.AceQualifier == AceQualifier.AccessDenied && (a.AceFlags & AceFlags.NoPropagateInherit) != 0) continue;
                 bool plain = a.AceType == AceType.AccessAllowed || a.AceType == AceType.AccessDenied;
                 if (q.AceQualifier != AceQualifier.AccessAllowed && q.AceQualifier != AceQualifier.AccessDenied) continue;
                 if (q.AceQualifier == AceQualifier.AccessDenied && !plain) continue;
@@ -726,7 +744,7 @@ public static class GlimFs {
                 if ((m & 0x80000000) != 0) m |= 0x120089;
                 if ((m & 0x20000000) != 0) m |= 0x1200A0;
                 m &= 0x0FFFFFFF;
-                acl.InsertAce(acl.Count, new CommonAce(AceFlags.None, q.AceQualifier, (int)m, q.SecurityIdentifier, false, null));
+                acl.InsertAce(acl.Count, new CommonAce(AceFlags.None, q.AceQualifier, (int)m, who, false, null));
             }
             if (acl.Count == 0) continue;
             var child = new RawSecurityDescriptor(ControlFlags.DiscretionaryAclPresent | ControlFlags.SelfRelative, sys, sys, null, acl);

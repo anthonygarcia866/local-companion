@@ -244,9 +244,11 @@ function Get-GlimStillWritable([string]$Sid, $Targets) {
 # With Tamper Protection on, nobody (elevated administrators included) may
 # change permissions in it, so setup can't put glim-agent's deny there. They
 # CAN be read, so instead of trusting that, its safety is PROVEN: glim-agent's
-# real access (AuthZ) to every item in it, what it would get on a file or
-# folder created in each folder later, and that it can't replace the folder
-# from its parent. Only this exact folder; never a link; owner SYSTEM,
+# real access (AuthZ) to every item in it that can be read, what it would get
+# on a file or folder that inherits its permissions from each folder there
+# later, and that it can't replace the folder from its parent. (Not covered:
+# something Defender itself gives other permissions, or moves in; the next
+# check sees it.) Only this exact folder; never a link; owner SYSTEM,
 # Administrators or TrustedInstaller.
 $GlimDefender = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Microsoft\Windows Defender'
 function Test-GlimTamperProtection { try { (Get-MpComputerStatus -ErrorAction Stop).IsTamperProtected -eq $true } catch { $false } }
@@ -266,7 +268,7 @@ function Get-GlimDefenderProof([string]$Sid, [string]$Root = $GlimDefender, [swi
             if (-not [GlimFs]::IsRealDir($Root)) { $bad.Add("$Root is not a real folder") }
             foreach ($p in @((Split-Path $Root -Parent), $Root)) {
                 $e = 0; $sd = [GlimFs]::ReadSd($p, [ref]$e)
-                if ($null -eq $sd) { $unread.Add("$p (error $e)"); continue }
+                if ($null -eq $sd) { $bad.Add("$p couldn't be read (error $e): not proven"); continue }
                 $g = $chk.Granted($sd) -band $GlimWrite
                 if ($g) { $bad.Add(('{0}: 0x{1:X}' -f $p, $g)) }
                 if ($p -eq $Root) {
@@ -283,6 +285,7 @@ function Get-GlimDefenderProof([string]$Sid, [string]$Root = $GlimDefender, [swi
                 for ($i = 0; $i -lt $r.Hits.Count; $i++) { $bad.Add("$($r.Hits[$i]): $($r.Details[$i])") }
                 foreach ($u in $r.Unreadable) { $unread.Add($u) }
                 foreach ($u in $r.Unlistable) { $unread.Add("$u (couldn't list its contents)") }
+                if ($items -eq 0 -and $unread.Count) { $bad.Add("nothing in $Root could be judged: not proven") }
             }
         } finally { $chk.Dispose() }
     }
