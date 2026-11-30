@@ -232,11 +232,11 @@ function Get-GlimStillWritable([string]$Sid, $Targets) {
                 $r = [GlimFs]::Walk($t.Path, 'access', $null, [uint32]$mask, $checker)
                 foreach ($h in $r.Hits) { if (-not $seen.ContainsKey($h.ToLowerInvariant())) { $seen[$h.ToLowerInvariant()] = $true; $writable.Add($h) } }
                 foreach ($u in $r.Unreadable) { $unreadable.Add($u) }
-                foreach ($u in $r.Unlistable) { $unreadable.Add("$u (couldn't list its contents)") }
+                foreach ($u in $r.Unlistable) { $unreadable.Add("$u (not checked in full)") }
             }
         }
     } finally { $checker.Dispose() }
-    foreach ($d in $GlimUnlistable) { $x = "$d (couldn't list its contents)"; if (-not $unreadable.Contains($x)) { $unreadable.Add($x) } }
+    foreach ($d in $GlimUnlistable) { $x = "$d (not checked in full)"; if (-not $unreadable.Contains($x)) { $unreadable.Add($x) } }
     @{ Writable = @($writable | Sort-Object -Unique); Unreadable = @($unreadable | Sort-Object -Unique) }
 }
 
@@ -284,14 +284,14 @@ function Get-GlimDefenderProof([string]$Sid, [string]$Root = $GlimDefender, [swi
                 $items = $r.Items
                 for ($i = 0; $i -lt $r.Hits.Count; $i++) { $bad.Add("$($r.Hits[$i]): $($r.Details[$i])") }
                 foreach ($u in $r.Unreadable) { $unread.Add($u) }
-                foreach ($u in $r.Unlistable) { $unread.Add("$u (couldn't list its contents)") }
+                foreach ($u in $r.Unlistable) { $unread.Add("$u (not checked in full)") }
                 if ($items -eq 0 -and $unread.Count) { $bad.Add("nothing in $Root could be judged: not proven") }
             }
         } finally { $chk.Dispose() }
     }
     [pscustomobject]@{ Exists = $there; Tamper = $tamper; Bad = @($bad); Unreadable = @($unread); Items = $items
         # Tamper Protection off: then setup can lock it like any tree; did it?
-        Locked = ($there -and -not $tamper -and $bad.Count -eq 0 -and [GlimFs]::HasInheritableDeny($Root, $Sid, [uint32]0xD0156) -and [GlimFs]::Walk($Root, 'nodeny', [string[]]@($Sid), [uint32]0xD0156, $null).Hits.Count -eq 0)
+        Locked = ($there -and -not $tamper -and $bad.Count -eq 0 -and [GlimFs]::HasInheritableDeny($Root, $Sid, [uint32]0xD0156) -and $(if ($there) { $lw = [GlimFs]::Walk($Root, 'nodeny', [string[]]@($Sid), [uint32]0xD0156, $null); $lw.Hits.Count + $lw.Unlistable.Count + $lw.Unreadable.Count -eq 0 } else { $false }))
         Ok = ($there -and $tamper -and $bad.Count -eq 0) }
 }
 

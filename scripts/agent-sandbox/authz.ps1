@@ -245,7 +245,7 @@ public static class GlimFs {
         } finally { CloseHandle(h); }
     }
 
-    public struct Entry { public string Path; public bool Dir; public bool Link; }
+    public struct Entry { public string Path; public bool Dir; public bool Link; public long Id; }
 
     [DllImport("advapi32.dll", SetLastError = true)]
     static extern bool SetKernelObjectSecurity(IntPtr h, uint info, byte[] sd);
@@ -549,14 +549,14 @@ public static class GlimFs {
         var outv = new List<Entry>();
         IntPtr buf = Marshal.AllocHGlobal(65536);
         try {
-            int cls = 0x0F;   // FileFullDirectoryRestartInfo, then FileFullDirectoryInfo
+            int cls = 0x0B;   // FileIdBothDirectoryRestartInfo, then FileIdBothDirectoryInfo
             while (true) {
                 if (!GetFileInformationByHandleEx(h, cls, buf, 65536)) {
                     int e = Marshal.GetLastWin32Error();
                     if (e == 18) break;   // no more files
                     error = e; return null;
                 }
-                cls = 0x0E;
+                cls = 0x0A;
                 int off = 0;
                 while (true) {
                     IntPtr p = new IntPtr(buf.ToInt64() + off);
@@ -566,10 +566,10 @@ public static class GlimFs {
                     // With the reparse attribute set, EaSize (offset 64) holds the reparse tag.
                     uint tag = (attr & 0x400) != 0 ? (uint)Marshal.ReadInt32(p, 64) : 0;
                     bool link = (attr & 0x400) != 0 && (tag & 0x20000000) != 0;   // IsReparseTagNameSurrogate
-                    string name = Marshal.PtrToStringUni(new IntPtr(p.ToInt64() + 68), nlen / 2);
+                    string name = Marshal.PtrToStringUni(new IntPtr(p.ToInt64() + 104), nlen / 2);
                     if (name != "." && name != "..") {
                         string full = dir.EndsWith("\\") ? dir + name : dir + "\\" + name;
-                        outv.Add(new Entry { Path = full, Dir = (attr & 0x10) != 0, Link = link });
+                        outv.Add(new Entry { Path = full, Dir = (attr & 0x10) != 0, Link = link, Id = Marshal.ReadInt64(p, 96) });
                     }
                     if (next == 0) break;
                     off += next;
@@ -627,83 +627,186 @@ public static class GlimFs {
     // allow giving one of `sids` a bit of `mask`. Mode "access": a hit is an
     // item `checker` gets a bit of `mask` on. Mode "nodeny": a hit is a real
     // folder with no deny for sids[0] covering `mask` that its new items inherit.
-    // Items deleted or renamed while it walks (errors 2, 3) are not "couldn't
-    // be read" (owner 2026-11-29) and never just dropped (review 2026-11-29):
-    // the folder they were in (or, if that's gone too, the nearest one still
-    // there) is walked again after the rest, up to Rounds times, which finds
-    // what came in their place. Still changing after that: reported.
+    // Items deleted, renamed, moved or replaced while it walks (errors 2, 3)
+    // are not "couldn't be read" (owner 2026-11-29) and never just dropped
+    // (reviews 2026-11-29). Windows' file id tells which: an item that vanished
+    // is looked up by its id (gone = deleted; elsewhere under `root` = the
+    // folder it's in now is checked again; outside = reported), and a folder
+    // counts as checked only while the same id is at its path (else it and
+    // everything below it is checked again). Up to Rounds times; what still
+    // changes then is reported. A change that leaves no trace while walking (an
+    // item moved between two checks without being missed) can't be seen by any
+    // walk: callers walk again at the end.
     public static WalkResult Walk(string root, string mode, string[] sids, uint mask, GlimAuthz.Checker checker) {
-        var res = new WalkResult();
-        var dirs = new HashSet<string>(StringComparer.Ordinal);   // folders queued already
-        var hit = new HashSet<string>(StringComparer.Ordinal);    // hits, unreadable: each once
-        var q = new Queue<string>(); q.Enqueue(root);
+        var w = new Walker { Root = root, Mode = mode, Sids = sids, Mask = mask, Checker = checker };
+        w.Q.Enqueue(root);
         for (int round = 0; ; round++) {
-            var churn = new HashSet<string>(StringComparer.Ordinal);
-            while (q.Count > 0) Judge(q.Dequeue(), root, round == 0, mode, sids, mask, checker, res, dirs, hit, q, churn);
-            if (churn.Count == 0) return res;
-            if (round == Rounds) {
-                foreach (var d in churn) if (hit.Add("L" + d)) res.Unlistable.Add(d + " (kept changing while it was checked)");
-                return res;
-            }
+            w.First = round == 0;
+            while (w.Q.Count > 0) w.Judge(w.Q.Dequeue());
+            if (w.Churn.Count == 0 && w.Lost.Count == 0) return w.Res;
             System.Threading.Thread.Sleep(200);
-            // Folders below one another are judged on their own: each once.
-            foreach (var d in churn) q.Enqueue(d);
+            w.Resolve(round == Rounds);
+            if (round == Rounds) {
+                foreach (var d in w.Churn) if (w.Hit.Add("L" + d)) w.Res.Unlistable.Add(d + " (kept changing while it was checked)");
+                return w.Res;
+            }
+            if (w.Churn.Count == 0) return w.Res;
+            w.Forget();
+            foreach (var d in w.Churn) w.Q.Enqueue(d);
+            w.Churn.Clear();
         }
     }
     const int Rounds = 3, Passes = 5;
 
-    static void Judge(string dir, string root, bool first, string mode, string[] sids, uint mask, GlimAuthz.Checker checker,
-                      WalkResult res, HashSet<string> dirs, HashSet<string> hit, Queue<string> q, HashSet<string> churn) {
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        for (int pass = 0; pass < Passes; pass++) {
-            int err; var kids = List(dir, out err);
-            if (kids == null) {
-                // The root, or a folder that still opens: couldn't be listed.
-                // Gone: judge the nearest folder above that's still there.
-                if (Gone(err) && Exists(dir) == 1) { res.Vanished++; churn.Add(dir); return; }   // back already: again later
-                if (!Gone(err) || dir == root || Exists(dir) != 0) { if (hit.Add("L" + dir)) res.Unlistable.Add(dir + " (error " + err + ")"); return; }
-                res.Vanished++; dirs.Remove(dir);
-                string up = dir;
-                do { up = up.Substring(0, up.LastIndexOf('\\')); dirs.Remove(up); } while (up.Length > root.Length && Exists(up) == 0);
-                churn.Add(up.Length < root.Length ? root : up);
-                return;
-            }
-            bool lost = false;
-            foreach (var k in kids) {
-                if (!seen.Add(k.Path)) continue;
-                bool real = k.Dir && !k.Link;
-                if (real && dirs.Contains(k.Path)) continue;   // judged in an earlier round
-                int e2; byte[] sd = ReadSd(k.Path, out e2);
-                if (sd == null && Gone(e2)) {
-                    res.Vanished++; seen.Remove(k.Path); lost = true;
-                    if (Exists(dir) == 0) break;               // the whole folder went: no point asking item by item
-                    continue;
-                }
-                if (real) { dirs.Add(k.Path); q.Enqueue(k.Path); }
-                if (k.Link && hit.Add("K" + k.Path)) res.Links.Add(k.Path);
-                if (sd == null) { if (hit.Add("U" + k.Path)) res.Unreadable.Add(k.Path + " (error " + e2 + ")"); continue; }
-                if (first || real) res.Items++;                // judged (a file judged again isn't counted again)
-                string why = "";
-                if (mode == "proof") {
-                    // what `checker` gets on it now, and (a real folder) on a
-                    // file or folder created in it later
-                    uint now = checker.Granted(sd) & mask;
-                    uint later = real ? NewChildAccess(sd, checker) & mask : 0;
-                    if ((now | later) != 0) why = "now 0x" + now.ToString("X") + ", new items 0x" + later.ToString("X");
-                } else if (mode == "nodeny") {
-                    // a real folder that new items inside wouldn't get a deny from
-                    if (real && !InhDeny(sd, sids[0], mask)) why = "no inheritable deny";
-                } else if (mode == "explicit") {
-                    why = ExplicitGrant(sd, sids, mask);
-                } else {
-                    uint g = checker.Granted(sd);
-                    if ((g & mask) != 0) why = "0x" + (g & mask).ToString("X");
-                }
-                if (why.Length > 0 && hit.Add("H" + k.Path)) { res.Hits.Add(k.Path); res.Details.Add(why); res.HitIsDir.Add(real); }
-            }
-            if (!lost) return;       // a listing with nothing missing: settled
+    sealed class Walker {
+        public string Root, Mode; public string[] Sids; public uint Mask; public GlimAuthz.Checker Checker;
+        public WalkResult Res = new WalkResult(); public bool First;
+        public Dictionary<string, long> Dirs = new Dictionary<string, long>(StringComparer.Ordinal);   // folders queued: path -> id
+        public HashSet<string> Hit = new HashSet<string>(StringComparer.Ordinal);      // reported already: each once
+        public Queue<string> Q = new Queue<string>();
+        public HashSet<string> Churn = new HashSet<string>(StringComparer.Ordinal);    // to check again
+        public HashSet<string> Stale = new HashSet<string>(StringComparer.Ordinal);    // no longer what was checked, with all below
+        public Dictionary<long, string> Lost = new Dictionary<long, string>();         // vanished: id -> last path
+
+        static string Up(string p, string root) {
+            int i = p.LastIndexOf('\\');
+            string u = i > 0 ? p.Substring(0, i) : root;
+            return u.Length < root.Length ? root : u;
         }
-        churn.Add(dir);              // listed Passes times, something missing each time: again later
+
+        // Something under `dir` vanished: the highest folder on the way down to
+        // it that isn't the one that was checked is stale; its parent is listed
+        // again (the folder itself if all are still the same).
+        void Missing(string dir) {
+            string stale = null;
+            for (string c = dir; c != Root && c.Length > Root.Length; c = Up(c, Root)) {
+                long id, had;
+                bool same = FileId(c, out id) && Dirs.TryGetValue(c, out had) && had == id;
+                if (!same) stale = c;
+            }
+            if (stale == null) { Churn.Add(dir); return; }
+            Stale.Add(stale); Churn.Add(Up(stale, Root));
+        }
+
+        public void Judge(string dir) {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int pass = 0; pass < Passes; pass++) {
+                int err; var kids = List(dir, out err);
+                if (kids == null) {
+                    if (!Gone(err) || dir == Root) { if (Hit.Add("L" + dir)) Res.Unlistable.Add(dir + " (error " + err + ")"); return; }
+                    long id;
+                    if (Dirs.TryGetValue(dir, out id)) Lost[id] = dir;
+                    Res.Vanished++; Missing(dir);
+                    return;
+                }
+                bool lost = false;
+                foreach (var k in kids) {
+                    if (!seen.Add(k.Path)) continue;
+                    bool real = k.Dir && !k.Link;
+                    long had;
+                    if (real && Dirs.TryGetValue(k.Path, out had)) {
+                        if (had != k.Id) { Stale.Add(k.Path); Churn.Add(dir); }   // another folder under that name now
+                        continue;
+                    }
+                    int e2; byte[] sd = ReadSd(k.Path, out e2);
+                    if (sd == null && Gone(e2)) {
+                        Res.Vanished++; seen.Remove(k.Path); lost = true; Lost[k.Id] = k.Path;
+                        if (Exists(dir) == 0) { Missing(dir); return; }
+                        continue;
+                    }
+                    if (real) { Dirs[k.Path] = k.Id; Q.Enqueue(k.Path); }
+                    if (k.Link && Hit.Add("K" + k.Path)) Res.Links.Add(k.Path);
+                    if (sd == null) { if (Hit.Add("U" + k.Path)) Res.Unreadable.Add(k.Path + " (error " + e2 + ")"); continue; }
+                    if (First || real) Res.Items++;
+                    string why = "";
+                    if (Mode == "proof") {
+                        // what the checker gets on it now, and (a real folder)
+                        // on a file or folder created in it later
+                        uint now = Checker.Granted(sd) & Mask;
+                        uint later = real ? NewChildAccess(sd, Checker) & Mask : 0;
+                        if ((now | later) != 0) why = "now 0x" + now.ToString("X") + ", new items 0x" + later.ToString("X");
+                    } else if (Mode == "nodeny") {
+                        // a real folder that new items inside wouldn't get a deny from
+                        if (real && !InhDeny(sd, Sids[0], Mask)) why = "no inheritable deny";
+                    } else if (Mode == "explicit") {
+                        why = ExplicitGrant(sd, Sids, Mask);
+                    } else {
+                        uint g = Checker.Granted(sd);
+                        if ((g & Mask) != 0) why = "0x" + (g & Mask).ToString("X");
+                    }
+                    if (why.Length > 0 && Hit.Add("H" + k.Path)) { Res.Hits.Add(k.Path); Res.Details.Add(why); Res.HitIsDir.Add(real); }
+                }
+                if (!lost) return;       // a listing with nothing missing: settled
+                Missing(dir);            // (its own path may hold another folder by now)
+            }
+        }
+
+        // What vanished, by id: deleted, or where is it now?
+        public void Resolve(bool last) {
+            var still = new Dictionary<long, string>();
+            IntPtr vol = CreateFileW(Raw(Root), 0x80, 7, IntPtr.Zero, 3, BACKUP | REPARSE, IntPtr.Zero);
+            try {
+                foreach (var l in Lost) {
+                    string now = null; int e = 5;
+                    if (vol != BAD) PathOfId(vol, l.Key, out now, out e);
+                    if (e == 2 || e == 3 || e == 87) continue;                       // no such file any more: deleted
+                    if (e != 0 || now == null) { if (last) Say(l.Value, "vanished; can't tell where it went (error " + e + ")"); else still[l.Key] = l.Value; continue; }
+                    if (now.IndexOf(@"\$Extend\$Deleted\", StringComparison.OrdinalIgnoreCase) >= 0) continue;   // deleted, still open somewhere
+                    string r = Root.EndsWith("\\") ? Root : Root + "\\";
+                    if (!now.StartsWith(r, StringComparison.OrdinalIgnoreCase)) { Say(l.Value, "moved to " + now + " while it was checked"); continue; }
+                    // Under the root: in the spelling this walk uses for it.
+                    now = r + now.Substring(r.Length);
+                    Stale.Add(now); Churn.Add(Up(now, Root));
+                }
+            } finally { if (vol != BAD) CloseHandle(vol); }
+            Lost = still;
+            if (!last && still.Count > 0) foreach (var p in still.Values) Churn.Add(Root == Up(p, Root) || Exists(Up(p, Root)) != 1 ? Root : Up(p, Root));
+        }
+        void Say(string path, string what) { if (Hit.Add("L" + path)) Res.Unlistable.Add(path + " (" + what + ")"); }
+
+        // Folders no longer what was checked, and all below them: unknown again.
+        public void Forget() {
+            if (Stale.Count == 0) return;
+            var drop = new List<string>();
+            foreach (var d in Dirs.Keys)
+                for (string c = d; c.Length > Root.Length; c = Up(c, Root)) if (Stale.Contains(c)) { drop.Add(d); break; }
+            foreach (var d in drop) Dirs.Remove(d);
+            Stale.Clear();
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct FID { public uint Size; public int Type; public long Id; public long Pad; }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenFileById(IntPtr vol, ref FID id, uint access, uint share, IntPtr sa, uint flags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(IntPtr h, System.Text.StringBuilder buf, uint len, uint flags);
+
+    // Where the file or folder with this id is now (the item itself, never a
+    // link's target). False + error: 87 (or 2, 3) = there is no such id any more.
+    static bool PathOfId(IntPtr vol, long id, out string path, out int error) {
+        path = null; error = 0;
+        var d = new FID { Size = 24, Type = 0, Id = id };
+        IntPtr h = OpenFileById(vol, ref d, 0x80, 7, IntPtr.Zero, BACKUP | REPARSE);
+        if (h == BAD) { error = Marshal.GetLastWin32Error(); return false; }
+        try {
+            var sb = new System.Text.StringBuilder(32768);
+            uint n = GetFinalPathNameByHandleW(h, sb, 32768, 0);
+            if (n == 0 || n >= 32768) { error = n == 0 ? Marshal.GetLastWin32Error() : 122; return false; }
+            string p = sb.ToString();
+            if (p.StartsWith(@"\\?\UNC\")) p = @"\\" + p.Substring(8);
+            else if (p.StartsWith(@"\\?\")) p = p.Substring(4);
+            path = p; return true;
+        } finally { CloseHandle(h); }
+    }
+    // The id of what is at `path` now (a link itself).
+    static bool FileId(string path, out long id) {
+        id = 0;
+        IntPtr h = CreateFileW(Raw(path), 0x80, 7, IntPtr.Zero, 3, BACKUP | REPARSE, IntPtr.Zero);
+        if (h == BAD) return false;
+        try {
+            BHFI f; if (!GetFileInformationByHandle(h, out f)) return false;
+            id = ((long)f.IdxHi << 32) | f.IdxLo; return true;
+        } finally { CloseHandle(h); }
     }
 
     // "Not found": the file (2) or a folder on the way to it (3).

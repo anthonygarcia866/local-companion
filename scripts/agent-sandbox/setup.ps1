@@ -353,8 +353,8 @@ $lockFailed = New-Object System.Collections.Generic.List[string]
 function Add-LockFailed([string]$x) { if (-not $lockFailed.Contains($x)) { $lockFailed.Add($x) } }
 # AddDeny, but an item that isn't there any more (Windows error 2 or 3) is
 # tried again and then let go: deleted since it was found, so there is nothing
-# to lock (owner 2026-11-29). Returns -9 for that. The walk that follows finds
-# whatever came in its place.
+# to lock (owner 2026-11-29). Returns -9 for that; the caller goes again, and the
+# walks that follow check what's there then.
 function Lock-Item([string]$p, [uint32]$need, [bool]$inherit) {
     $rc = 0
     for ($n = 0; $n -lt 3; $n++) {
@@ -417,6 +417,9 @@ elseif ($agentSid) {
         if ($t.Scope -ne 'tree') { continue }
         $need = if ($t.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
         $r = [GlimFs]::Walk($t.Path, 'nodeny', [string[]]@($agentSid), [uint32]$need, $null)
+        # Folders that kept changing: not done, so another pass (review L-3).
+        # (Ones that can't be read at all: the access walk below reports them.)
+        $gone += @($r.Unlistable | Where-Object { $_ -match 'kept changing|while it was checked|can''t tell where' })
         foreach ($h in $r.Hits) {
             # Microsoft Defender's folder: Tamper Protection refuses any change,
             # so it is proven safe instead (below, again after the last walk).
@@ -427,7 +430,7 @@ elseif ($agentSid) {
     }
     if (-not $gone.Count) { break }
     }
-    if ($gone.Count) { Add-LockFailed "$($gone.Count) folder(s) kept disappearing while they were locked, e.g. $($gone[0])" }
+    if ($gone.Count) { Add-LockFailed "$($gone.Count) folder(s) kept disappearing or changing while they were locked, e.g. $($gone[0])" }
     if ($nd) { Write-Host "  gave $nd folder(s) inside an inheritable deny" }
     Write-Host '  checking: walking every locked tree (about a minute)...'
     $v = Get-GlimStillWritable -Sid $agentSid -Targets $targets
@@ -457,9 +460,18 @@ elseif ($agentSid) {
         elseif ($defSkipped) { Add-LockFailed "$GlimDefender (Tamper Protection went off during this run: run setup.ps1 again)" }
         if ($def.Unreadable.Count) { Write-Warning "  $($def.Unreadable.Count) item(s) in $GlimDefender couldn't be read, so they are NOT proven (check.ps1 stays INCOMPLETE), e.g. $(($def.Unreadable | Select-Object -First 3) -join '; ')" }
     }
-    # A target deleted and made again during the run has no deny of its own.
+    # Last: a target deleted and made again during the run has no deny of its
+    # own, and a folder that appeared in a tree after the lock pass may pass
+    # none on (review L-1).
     foreach ($t in $targets) {
         $need = if ($t.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
+        if ($t.Scope -eq 'tree') {
+            foreach ($h in [GlimFs]::Walk($t.Path, 'nodeny', [string[]]@($agentSid), [uint32]$need, $null).Hits) {
+                if (Test-GlimUnder $h $GlimDefender) { if ($def.Ok) { continue } }
+                if ([GlimFs]::Exists($h) -ne 0 -and -not ($lockFailed | Where-Object { $_.StartsWith("$h (") })) { Add-LockFailed "$h (no deny that its new items would get, at the end of the run)" }
+            }
+        }
+        if ($lockFailed | Where-Object { $_.StartsWith("$($t.Path) (") }) { continue }   # listed already
         if ([GlimFs]::Exists($t.Path) -ne 0 -and -not [GlimFs]::HasDeny($t.Path, $agentSid, [uint32]$need, $t.Scope -eq 'tree')) { Add-LockFailed "$($t.Path) (no deny on it at the end of the run)" }
     }
     if ($lockFailed.Count) { $lockFailed | ForEach-Object { Write-Host "  NOT LOCKED: $_" -ForegroundColor Red } }
