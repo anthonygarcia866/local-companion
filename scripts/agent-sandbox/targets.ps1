@@ -146,18 +146,69 @@ function Get-GlimPathAncestors {
             $q = Split-Path -Parent $q
         }
     }
+    # Each link hop and every folder above it (a hop swapped redirects the lookup).
+    foreach ($x in (Get-GlimPathEntries)) {
+        foreach ($h in (Get-GlimPathHops $x)) {
+            $q = $h
+            while ($q) { if (Get-GlimItemOrNull $q) { & $emit $q }; $q = Split-Path -Parent $q }
+        }
+    }
     foreach ($f in @(Get-GlimPathFolders) + @(Get-GlimMissingPathParents)) {
         $q = Split-Path -Parent $f
         while ($q) { & $emit $q; $q = Split-Path -Parent $q }
     }
 }
 
-# PATH entries that lead into a place glim-agent may write (C:\GlimAgent, or
-# its own Windows profile): it could plant programs the owner would run
-# (review 5 L5). As written, and as really reached.
+# Every path a lookup of $Path passes through, link by link: $Path itself, each
+# link on the way by its real location, and where each one leads. A middle hop
+# counts as much as the ends (security review 2026-11-29: link -> a junction in
+# C:\GlimAgent\work -> a harmless folder). A hop that can't be told puts $Path
+# on $GlimPathUnresolved. Needs authz.ps1.
+function Get-GlimPathHops([string]$Path) {
+    function Lost { if (-not $GlimPathUnresolved.Contains($Path)) { $GlimPathUnresolved.Add($Path) } }
+    if ($Path -notmatch '^[A-Za-z]:\\') { Lost; return }   # a share: may be this PC, can't be told
+    $cur = [IO.Path]::GetFullPath($Path)
+    for ($n = 0; $n -lt 64; $n++) {
+        $cur
+        $at = $cur.Substring(0, 3)
+        $parts = @($cur.Substring(3) -split '\\' | Where-Object { $_ })
+        $next = $null
+        for ($i = 0; $i -lt $parts.Count; $i++) {
+            $p = $at.TrimEnd('\') + '\' + $parts[$i]
+            $st = [GlimFs]::Exists($p)
+            if ($st -eq 0) { return }          # not there (yet): nothing further to pass through
+            if ($st -ne 1) { Lost; return }
+            if ([GlimFs]::IsLink($p)) {
+                $real = [GlimAuthz]::FinalPath($at)
+                if (-not $real) { Lost; return }
+                $real.TrimEnd('\') + '\' + $parts[$i]
+                $to = [GlimFs]::LinkTarget($p)
+                if (-not $to) { Lost; return }
+                if ($to -notmatch '^[A-Za-z]:\\') {
+                    if ($to -match '^[A-Za-z]:|^\\\\|^Volume\{' -or $to -match '^\\\?') { Lost; return }
+                    # A relative link: from its own real folder (\x = that drive's root).
+                    $to = if ($to.StartsWith('\')) { $real.Substring(0, 2) + $to } else { $real.TrimEnd('\') + '\' + $to }
+                    if ($to -notmatch '^[A-Za-z]:\\') { Lost; return }
+                }
+                $rest = @($parts | Select-Object -Skip ($i + 1)) -join '\'
+                $next = [IO.Path]::GetFullPath($(if ($rest) { $to.TrimEnd('\') + '\' + $rest } else { $to }))
+                break
+            }
+            $at = $p
+        }
+        if (-not $next) { return }
+        $cur = $next
+    }
+    Lost   # too many links
+}
+
+# PATH entries that lead into, or through, a place glim-agent may write
+# (C:\GlimAgent, or its own Windows profile): it could plant programs the owner
+# would run (review 5 L5).
 function Get-GlimPathInSandbox([string]$AgentSid) {
     $own = @('C:\GlimAgent') + @(Get-GlimAgentProfile $AgentSid)
-    foreach ($x in @(Get-GlimPathEntries) + @(Get-GlimPathFolders) + @(Get-GlimMissingPathParents) | Sort-Object -Unique) {
+    $hops = @(Get-GlimPathEntries | ForEach-Object { Get-GlimPathHops $_ })
+    foreach ($x in $hops + @(Get-GlimPathFolders) + @(Get-GlimMissingPathParents) | Sort-Object -Unique) {
         foreach ($o in $own) { if (Test-GlimUnder $x $o) { $x; break } }
     }
 }

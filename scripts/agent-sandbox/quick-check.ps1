@@ -112,6 +112,7 @@ try {
         return $true
     }
     foreach ($x in @(Get-GlimPathInSandbox $sid)) { Fail "PATH entry where $AgentName may write: $x (take it off PATH)" }
+    foreach ($x in $GlimPathUnresolved) { Fail "PATH entry that can't be followed to a real folder: $x" }
     foreach ($l in $GlimLinkFindings) { Fail "a link all users could change: $l (fix by hand; tell Claude)" }
 
     $checker = New-Object GlimAuthz+Checker $sid
