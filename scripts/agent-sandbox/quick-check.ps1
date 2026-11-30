@@ -15,14 +15,15 @@
 #   - every lock target (the list setup saved, plus a fresh look at drive
 #     roots, top-level folders, PATH folders and the named folders, where
 #     a recreated folder turns up) is denied to it, and it can't write the
-#     target or anything directly inside a locked tree;
+#     target or anything directly inside a locked tree; no PATH entry leads
+#     into a folder glim-agent may write;
 #   - the four "Glim agent sandbox" firewall rules exist, are enabled, block
 #     and name it (plan §2; setup.ps1 step 8).
 # Deep trees are walked in full only by setup.ps1 and check.ps1.
 #
 # -Repair: a target found writable again gets its deny back, but only where
 # that is safe from here, without elevation: a real folder or file (never a
-# link; AddDeny itself refuses a hard-linked file or a null DACL) that you may
+# link; AddDeny itself refuses a null DACL) that you may
 # change the permissions of (typically one an app just recreated under your
 # account), through the same non-propagating writer as setup; a tree is then
 # walked once (at most 20,000 items) and fixed the same way. Anything else is
@@ -95,7 +96,7 @@ try {
             if ($path) { $targets[$path.ToLowerInvariant()] = [pscustomobject]@{ Path = $path; Scope = $scope; Deny = $deny } }
         }
     } else { Fail 'setup.ps1 has no saved lock list yet (run setup.ps1)' }
-    foreach ($t in @(Get-GlimLockTargets -OwnerProfile $env:USERPROFILE -Quick)) {
+    foreach ($t in @(Get-GlimLockTargets -OwnerProfile $env:USERPROFILE -AgentSid $sid -Quick)) {
         $k = $t.Path.ToLowerInvariant()
         if (-not $targets.Contains($k)) { $targets[$k] = [pscustomobject]@{ Path = $t.Path; Scope = $t.Scope; Deny = $t.Deny } }
     }
@@ -110,6 +111,7 @@ try {
         Fail "$p`: Windows won't show you its permissions and setup.ps1 didn't verify it as a system folder (run setup.ps1 elevated)"
         return $true
     }
+    foreach ($x in @(Get-GlimPathInSandbox $sid)) { Fail "PATH entry where $AgentName may write: $x (take it off PATH)" }
     foreach ($l in $GlimLinkFindings) { Fail "a link all users could change: $l (fix by hand; tell Claude)" }
 
     $checker = New-Object GlimAuthz+Checker $sid
@@ -128,7 +130,7 @@ try {
             if ([GlimFs]::IsLink($p)) { return 'it is a link' }
             $need = if ($t.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
             $rc = [GlimFs]::AddDeny($p, $sid, [uint32]$need, $tree)
-            switch ($rc) { 0 { return '' } -2 { return 'a hard-linked file' } -3 { return 'a null DACL' } 5 { return 'you may not change its permissions without elevation' } default { return "error $rc" } }
+            switch ($rc) { 0 { return '' } -3 { return 'a null DACL' } 5 { return 'you may not change its permissions without elevation' } default { return "error $rc" } }
         }
         foreach ($t in $targets.Values) {
             if (-not (Test-Path -LiteralPath $t.Path)) { continue }   # gone: nothing to write in (a recreated one is found by discovery)
@@ -176,10 +178,13 @@ try {
 
     # ── The firewall (setup.ps1 step 8) ─────────────────────────────────────
     $rules = @(Get-NetFirewallRule -Group 'Glim agent sandbox' -ErrorAction SilentlyContinue)
-    if ($rules.Count -ne 4) { Fail "$($rules.Count) of the 4 'Glim agent sandbox' firewall rules (run setup.ps1)" }
-    foreach ($r in $rules) {
-        $sf = $r | Get-NetFirewallSecurityFilter
-        if ($r.Enabled -ne 'True' -or $r.Action -ne 'Block' -or "$($sf.LocalUser)" -ne "D:(A;;CC;;;$sid)") { Fail "firewall rule '$($r.DisplayName)' changed" }
+    $fwWant = @(Get-GlimFirewallRules)
+    if ($rules.Count -ne $fwWant.Count) { Fail "$($rules.Count) of the $($fwWant.Count) 'Glim agent sandbox' firewall rules (run setup.ps1)" }
+    foreach ($w in $fwWant) {
+        $h = @($rules | Where-Object { $_.Name -eq $w.Name })
+        if ($h.Count -ne 1) { Fail "firewall rule '$($w.Display)' is missing (run setup.ps1)"; continue }
+        $diff = Get-GlimFirewallDiff $h[0] $w $sid
+        if ($diff) { Fail "firewall rule '$($w.Display)' changed: $diff (run setup.ps1)" }
     }
     foreach ($p in @(Get-NetFirewallProfile | Where-Object { -not $_.Enabled })) { Fail "Windows Firewall is off for the $($p.Name) profile" }
 } catch {

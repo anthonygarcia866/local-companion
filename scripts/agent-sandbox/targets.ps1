@@ -12,7 +12,8 @@
 # It is: the owner's named folders (C:\tests, C:\glimtest, C:\c, C:\Drivers),
 # every top-level folder on a fixed or removable drive that any of those
 # logon SIDs can write (allow entries; a deny added by setup doesn't take it
-# off the list, so check and remove still see it), every PATH folder (system and
+# off the list, so check and remove still see it) or that glim-agent itself
+# can, whatever in the other top-level folders it can write, every PATH folder (system and
 # the owner's) outside the owner's profile that they can write, and each
 # drive root (folder only: a tree deny on C:\ would touch the whole drive).
 # Exceptions, both folder-only: C:\$Recycle.Bin (its per-user folders belong
@@ -149,6 +150,81 @@ function Get-GlimPathAncestors {
         $q = Split-Path -Parent $f
         while ($q) { & $emit $q; $q = Split-Path -Parent $q }
     }
+}
+
+# PATH entries that lead into a place glim-agent may write (C:\GlimAgent, or
+# its own Windows profile): it could plant programs the owner would run
+# (review 5 L5). As written, and as really reached.
+function Get-GlimPathInSandbox([string]$AgentSid) {
+    $own = @('C:\GlimAgent') + @(Get-GlimAgentProfile $AgentSid)
+    foreach ($x in @(Get-GlimPathEntries) + @(Get-GlimPathFolders) + @(Get-GlimMissingPathParents) | Sort-Object -Unique) {
+        foreach ($o in $own) { if (Test-GlimUnder $x $o) { $x; break } }
+    }
+}
+
+# glim-agent's own Windows profile folder (its settings; made by Windows when
+# it first logs on), from the admin-only profile list; nothing if it has none.
+function Get-GlimAgentProfile([string]$AgentSid) {
+    if (-not $AgentSid) { return }
+    $pl = Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$AgentSid" -Name ProfileImagePath -ErrorAction SilentlyContinue
+    if ($pl -and $pl.ProfileImagePath -match '^[A-Za-z]:\\Users\\glim-agent(\.[^\\]+)?$') { $pl.ProfileImagePath }
+}
+
+# The firewall rules (setup.ps1 step 8 makes them; quick-check.ps1 and
+# net-check.ps1 read them back): out only to the proxy on 127.0.0.1, nothing in.
+# The TCP and UDP rules name no address: Windows refuses ::1 in a rule, and
+# without one they cover every address, 127.x and ::1 included. (So TCP to
+# ::1 on the proxy's own port isn't covered; the proxy listens on 127.0.0.1.)
+function Get-GlimFirewallUser([string]$Sid) { "D:(A;;CC;;;$Sid)" }
+function Get-GlimFirewallRules([int]$ProxyPort = 47643) {
+    $below = $ProxyPort - 1; $above = $ProxyPort + 1
+    @{ Name = 'GlimAgent-Out-NotThisPC'; Display = 'Glim agent: block outbound off this PC'; Dir = 'Outbound'; Proto = 'Any'
+       Remote = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'); Port = $null }
+    @{ Name = 'GlimAgent-Out-Tcp'; Display = "Glim agent: block TCP except the proxy's port"; Dir = 'Outbound'; Proto = 'TCP'
+       Remote = $null; Port = @("1-$below", "$above-65535") }
+    @{ Name = 'GlimAgent-Out-Udp'; Display = 'Glim agent: block UDP'; Dir = 'Outbound'; Proto = 'UDP'; Remote = $null; Port = $null }
+    @{ Name = 'GlimAgent-In'; Display = 'Glim agent: block inbound'; Dir = 'Inbound'; Proto = 'Any'; Remote = $null; Port = $null }
+}
+# Addresses as first-last pairs, sorted: Windows may show a range as a subnet.
+function Get-GlimAddressSet($List) {
+    $out = foreach ($x in @($List)) {
+        $t = "$x"
+        if ($t -match '^(.+)-(.+)$') { $a = [Net.IPAddress]::Parse($matches[1]); $b = [Net.IPAddress]::Parse($matches[2]) }
+        elseif ($t -match '^(.+)/(.+)$') {
+            $a = [Net.IPAddress]::Parse($matches[1]); $by = $a.GetAddressBytes(); $mk = New-Object byte[] $by.Length
+            $m2 = $matches[2]; if ($m2 -match '^\d+$') { for ($i = 0; $i -lt [int]$m2; $i++) { $mk[[Math]::Floor($i / 8)] = $mk[[Math]::Floor($i / 8)] -bor (0x80 -shr ($i % 8)) } } else { $mk = [Net.IPAddress]::Parse($m2).GetAddressBytes() }
+            $lo = New-Object byte[] $by.Length; $hi = New-Object byte[] $by.Length
+            for ($i = 0; $i -lt $by.Length; $i++) { $lo[$i] = $by[$i] -band $mk[$i]; $hi[$i] = $by[$i] -bor (255 -bxor $mk[$i]) }
+            $a = New-Object Net.IPAddress (, $lo); $b = New-Object Net.IPAddress (, $hi)
+        } else { $a = [Net.IPAddress]::Parse($t); $b = $a }
+        "$a-$b"
+    }
+    @($out | Sort-Object) -join ','
+}
+# What differs between the rule and what it must be ("" = nothing).
+function Get-GlimFirewallDiff($Have, $Want, [string]$Sid) {
+    $af = $Have | Get-NetFirewallAddressFilter
+    $pf = $Have | Get-NetFirewallPortFilter
+    $sf = $Have | Get-NetFirewallSecurityFilter
+    $ap = $Have | Get-NetFirewallApplicationFilter
+    $sv = $Have | Get-NetFirewallServiceFilter
+    $it = $Have | Get-NetFirewallInterfaceTypeFilter
+    $bad = @()
+    if ("$($Have.Enabled)" -ne 'True') { $bad += 'off' }
+    if ("$($Have.Action)" -ne 'Block') { $bad += "action $($Have.Action)" }
+    if ("$($Have.Direction)" -ne $Want.Dir) { $bad += "direction $($Have.Direction)" }
+    if ("$($Have.Profile)" -ne 'Any') { $bad += "profile $($Have.Profile)" }
+    # Exactly one entry, for it (Windows may add an owner in front).
+    if ("$($sf.LocalUser)" -notmatch ('^(O:[A-Z]{2})?(G:[A-Z]{2})?' + [regex]::Escape((Get-GlimFirewallUser $Sid)) + '$')) { $bad += 'the user' }
+    if ("$($pf.Protocol)" -ne $Want.Proto) { $bad += "protocol $($pf.Protocol)" }
+    $ra = @($af.RemoteAddress) -join ','
+    $sameA = if (-not $Want.Remote) { $ra -eq 'Any' } else { try { (Get-GlimAddressSet $af.RemoteAddress) -eq (Get-GlimAddressSet $Want.Remote) } catch { $false } }
+    if (-not $sameA) { $bad += "addresses $ra" }
+    $rp = @($pf.RemotePort | Sort-Object) -join ','
+    if ($rp -ne $(if ($Want.Port) { @($Want.Port | Sort-Object) -join ',' } else { 'Any' })) { $bad += "ports $rp" }
+    if ("$($af.LocalAddress)" -ne 'Any' -or "$($pf.LocalPort)" -ne 'Any') { $bad += 'a local address or port' }
+    if ("$($ap.Program)" -ne 'Any' -or ("$($ap.Package)" -and "$($ap.Package)" -ne 'Any') -or "$($sv.Service)" -ne 'Any' -or "$($it.InterfaceType)" -ne 'Any') { $bad += 'a program, service or interface' }
+    $bad -join ', '
 }
 
 # The files directly in each PATH folder (what PATH lookup runs).
@@ -353,6 +429,21 @@ function Get-GlimDefenderProof([string]$Sid, [string]$Root = $GlimDefender, [swi
 
 function Get-GlimLockTargets([string]$OwnerProfile, [switch]$Quick, [string]$AgentSid = '') {
     $out = [ordered]@{}
+    # What lets it (or all users) write $p: broad entries, or (review 5 M2)
+    # glim-agent's own real access, which an entry naming it, or its owning
+    # the item, gives without any broad entry. An account already deleted
+    # (remove.ps1) has no access to find.
+    $real = $null
+    if ($AgentSid) { try { $real = New-Object GlimAuthz+Checker $AgentSid } catch { if (Get-LocalUser | Where-Object { $_.SID.Value -eq $AgentSid }) { throw } } }
+    function Why-Writable([string]$p) {
+        $w = Get-GlimBroadWrite $p
+        if ($w -or -not $real) { return $w }
+        $e = 0; $sd = [GlimFs]::ReadSd($p, [ref]$e)
+        if ($null -eq $sd) { return '' }   # (unreadable: reported by the walks and by check.ps1)
+        $g = $real.Granted($sd) -band $GlimWrite
+        if ($g) { 'glim-agent itself: 0x{0:X}' -f $g } else { '' }
+    }
+    try {
     function Add-Target([string]$p, [string]$scope, [string]$why, [string]$deny = 'write') {
         $k = $p.ToLowerInvariant()
         if (Test-GlimUnder $p 'C:\GlimAgent') { return }
@@ -367,20 +458,20 @@ function Get-GlimLockTargets([string]$OwnerProfile, [switch]$Quick, [string]$Age
     }
     foreach ($n in $GlimNamed) {
         if (Test-Path -LiteralPath $n -PathType Container) {
-            $w = Get-GlimBroadWrite $n
+            $w = Why-Writable $n
             Add-Target $n 'tree' ('on the named list' + $(if ($w) { "; writable now by $w" } else { '' }))
         }
     }
     foreach ($d in (Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DriveType -in 2, 3 })) {
         $root = $d.DeviceID + '\'
         if (-not (Test-Path -LiteralPath $root)) { continue }
-        $w = Get-GlimBroadWrite $root
+        $w = Why-Writable $root
         if ($w) { Add-Target $root 'folder' "drive root; writable by $w" }
         $errs = $null
         $rootKids = @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue -ErrorVariable errs)
         if ($errs) { if (-not $GlimUnlistable.Contains($root)) { $GlimUnlistable.Add($root) } }
         foreach ($c in @($rootKids | Where-Object { $_.PSIsContainer })) {
-            $w = Get-GlimBroadWrite $c.FullName
+            $w = Why-Writable $c.FullName
             if ($w) {
                 $scope = if ($c.Name -eq '$Recycle.Bin') { 'folder' } else { 'tree' }
                 Add-Target $c.FullName $scope "top-level folder; writable by $w"
@@ -388,48 +479,57 @@ function Get-GlimLockTargets([string]$OwnerProfile, [switch]$Quick, [string]$Age
         }
         # Files directly at the root (a folder-only deny on the root doesn't reach them).
         foreach ($f in @($rootKids | Where-Object { -not $_.PSIsContainer })) {
-            $w = Get-GlimBroadWrite $f.FullName
+            $w = Why-Writable $f.FullName
             if ($w) { Add-Target $f.FullName 'file' "file at the drive root; writable by $w" }
         }
     }
     foreach ($p in (Get-GlimPathFolders)) {
-        $w = Get-GlimBroadWrite $p
+        $w = Why-Writable $p
         if ($w) { Add-Target $p 'tree' "on PATH; writable by $w" }
     }
     foreach ($p in (Get-GlimMissingPathParents)) {
-        $w = Get-GlimBroadWrite $p
+        $w = Why-Writable $p
         if ($w) { Add-Target $p 'folder' "parent of a PATH folder that does not exist yet; writable by $w" }
     }
     foreach ($p in (Get-GlimPathAncestors)) {
         # A literal PATH entry itself is in this set too: a tree if it's a real
         # folder all users can write (it's also a PATH folder), else 'folder'.
         # A link is diverted to $GlimLinkFindings by Add-Target.
-        $w = Get-GlimBroadWrite $p
+        $w = Why-Writable $p
         if ($w) { Add-Target $p 'folder' "on the way to a PATH folder; writable by $w" }
     }
     foreach ($p in (Get-GlimPathFiles)) {
-        $w = Get-GlimBroadWrite $p
+        $w = Why-Writable $p
         if ($w) { Add-Target $p 'file' "program in a PATH folder; writable by $w" }
     }
     # -Quick (quick-check.ps1): the cheap places only, where a recreated
     # folder turns up; the two deep walks below are setup's and check.ps1's.
-    if ($Quick) { return $out.Values }
-    # Review 4 (H2): what glim-agent can write in C:\Windows and Program Files
-    # is FOUND, not listed: every item there its real access (AuthZ, from its
-    # SID and groups) lets it write. The topmost such folder becomes a tree
-    # target (what's below it is covered), a file a file target. Plus the
-    # list setup saved last time (in YOUR HKCU): an item it already locked is
-    # no longer writable, so it is kept by name, not found again.
+    if ($Quick) { $out.Values; return }
+    # Review 4 (H2), review 5 (M1): what glim-agent can write is FOUND, not
+    # listed: every item in every top-level folder of every fixed or removable
+    # drive that its real access (AuthZ, from its SID and groups) lets it
+    # write. Left out: C:\GlimAgent, its own Windows profile (its settings),
+    # your profile (below), and folders already locked as trees (walked in full
+    # by setup and check). The topmost such folder becomes a tree target
+    # (what's below it is covered), a file a file target. Plus the list setup
+    # saved last time (in YOUR HKCU): an item it already locked is no longer
+    # writable, so it is kept by name, not found again.
     if ($AgentSid) {
-        $chk = New-Object GlimAuthz+Checker $AgentSid
-        try {
-            foreach ($root in @("$env:SystemRoot", "$env:ProgramFiles", "${env:ProgramFiles(x86)}", "$env:ProgramW6432") | Where-Object { $_ } | Sort-Object -Unique) {
-                if (-not (Test-Path -LiteralPath $root)) { continue }
+        $chk = $real
+        if ($chk) {
+            $skip = [string[]]@(@('C:\GlimAgent', $OwnerProfile) + @(Get-GlimAgentProfile $AgentSid) + @($out.Values | Where-Object { $_.Scope -eq 'tree' } | ForEach-Object { $_.Path }))
+            $roots = @("$env:SystemRoot", "$env:ProgramFiles", "${env:ProgramFiles(x86)}", "$env:ProgramW6432") | Where-Object { $_ }
+            foreach ($d in (Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DriveType -in 2, 3 })) {
+                $roots += @(Get-ChildItem -LiteralPath ($d.DeviceID + '\') -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
+            }
+            foreach ($root in @($roots | Sort-Object -Unique)) {
+                if (@($skip | Where-Object { Test-GlimUnder $root $_ }).Count) { continue }
+                if (-not (Test-Path -LiteralPath $root) -or [GlimFs]::IsLink($root)) { continue }   # (a link: judged by its own entry, above)
                 # The root itself too (the walk starts below it).
                 $e0 = 0; $sd0 = [GlimFs]::ReadSd($root, [ref]$e0)
                 if ($null -eq $sd0) { $x = "$root (permissions unreadable)"; if (-not $GlimUnlistable.Contains($x)) { $GlimUnlistable.Add($x) } }
-                elseif ($chk.Granted($sd0) -band $GlimWrite) { Add-Target $root 'folder' "$AgentName can write it" }
-                $r = [GlimFs]::Walk($root, 'access', $null, [uint32]$GlimWrite, $chk)
+                elseif ($chk.Granted($sd0) -band $GlimWrite) { Add-Target $root 'folder' "glim-agent can write it" }
+                $r = [GlimFs]::Walk($root, 'access', $null, [uint32]$GlimWrite, $chk, $skip)
                 foreach ($u in $r.Unlistable) { if (-not $GlimUnlistable.Contains($u)) { $GlimUnlistable.Add($u) } }
                 # Items whose permissions couldn't be read: reported (not verified), never dropped.
                 foreach ($u in $r.Unreadable) { $x = "$u (permissions unreadable)"; if (-not $GlimUnlistable.Contains($x)) { $GlimUnlistable.Add($x) } }
@@ -437,10 +537,10 @@ function Get-GlimLockTargets([string]$OwnerProfile, [switch]$Quick, [string]$Age
                 foreach ($h in @($hits | Sort-Object { $_.Path.Length })) {
                     $covered = $false
                     foreach ($t in $out.Values) { if ($t.Scope -eq 'tree' -and (Test-GlimUnder $h.Path $t.Path)) { $covered = $true; break } }
-                    if (-not $covered) { Add-Target $h.Path $(if ($h.Dir) { 'tree' } else { 'file' }) "inside $root; $AgentName can write it" }
+                    if (-not $covered) { Add-Target $h.Path $(if ($h.Dir) { 'tree' } else { 'file' }) "inside $root; glim-agent can write it" }
                 }
             }
-        } finally { $chk.Dispose() }
+        }
         $sv = Get-ItemProperty -Path 'HKCU:\Software\Glim\AgentSandbox' -Name Targets -ErrorAction SilentlyContinue
         if ($sv) {
             foreach ($line in @($sv.Targets)) {
@@ -465,4 +565,5 @@ function Get-GlimLockTargets([string]$OwnerProfile, [switch]$Quick, [string]$Age
         Add-Target $sub.Path $scope "in your profile; its own entry lets all users in: $($sub.Why)" 'all'
     }
     $out.Values
+    } finally { if ($real) { $real.Dispose() } }
 }

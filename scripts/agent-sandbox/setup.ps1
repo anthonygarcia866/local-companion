@@ -347,6 +347,11 @@ else {
 # ── 6. Lock what everyone can write (owner 2026-11-22) ──────────────────────
 Step "6. Deny $AgentName write + delete $GlimDenyRights on these folders (nobody else's access changes)"
 $targets = @(Get-GlimLockTargets -OwnerProfile $OwnerProfile -AgentSid $agentSid)
+$inBox = @(Get-GlimPathInSandbox $agentSid)
+if ($inBox.Count) {
+    $inBox | ForEach-Object { Write-Host "  PATH entry where $AgentName may write: $_" -ForegroundColor Red }
+    if (-not $DryRun) { throw "$($inBox.Count) PATH entry(s) lead into a folder $AgentName may write (it could plant programs you would run). Take them off PATH, then run setup.ps1 again." }
+}
 foreach ($x in $GlimPathUnresolved) { Write-Warning "  PATH entry that doesn't resolve to a real folder (NOT verified): $x" }
 if ($GlimUnlistable.Count) {
     Write-Warning ("  $($GlimUnlistable.Count) item(s) couldn't be listed or read while finding what to lock, so anything below or in them isn't on the list (check.ps1 stays INCOMPLETE until they're readable; run elevated). E.g. " + (($GlimUnlistable | Select-Object -First 5) -join '; '))
@@ -373,7 +378,6 @@ function Lock-Item([string]$p, [uint32]$need, [bool]$inherit) {
 }
 function Get-LockWhy([int]$rc) {
     switch ($rc) {
-        -2 { 'a file with more than one hard link: its other names may be anywhere, so it is never changed' }
         -3 { 'a null DACL (everyone allowed): never changed' }
         default { "Windows error $rc" }
     }
@@ -425,7 +429,7 @@ elseif ($agentSid) {
         $r = [GlimFs]::Walk($t.Path, 'nodeny', [string[]]@($agentSid), [uint32]$need, $null)
         # Folders that kept changing: not done, so another pass (review L-3).
         # (Ones that can't be read at all: the access walk below reports them.)
-        $gone += @($r.Unlistable | Where-Object { $_ -match 'kept changing|while it was checked|can''t tell where' })
+        $gone += @($r.Unfinished)
         foreach ($h in $r.Hits) {
             # Microsoft Defender's folder: Tamper Protection refuses any change,
             # so it is proven safe instead (below, again after the last walk).
@@ -466,27 +470,49 @@ elseif ($agentSid) {
         elseif ($defSkipped) { Add-LockFailed "$GlimDefender (Tamper Protection went off during this run: run setup.ps1 again)" }
         if ($def.Unreadable.Count) { Write-Warning "  $($def.Unreadable.Count) item(s) in $GlimDefender couldn't be read, so they are NOT proven (check.ps1 stays INCOMPLETE), e.g. $(($def.Unreadable | Select-Object -First 3) -join '; ')" }
     }
-    # Last: a target deleted and made again during the run has no deny of its
-    # own, and a folder that appeared in a tree after the lock pass may pass
-    # none on (review L-1).
-    foreach ($t in $targets) {
-        $need = if ($t.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
-        if ($t.Scope -eq 'tree') {
-            $fw = [GlimFs]::Walk($t.Path, 'nodeny', [string[]]@($agentSid), [uint32]$need, $null)
-            foreach ($u in @($fw.Unlistable | Where-Object { $_ -match 'kept changing|while it was checked|can''t tell where' })) { Add-LockFailed "$u (last lock check not finished)" }
-            foreach ($h in $fw.Hits) {
-                if (Test-GlimUnder $h $GlimDefender) { if ($def.Ok) { continue } }
-                if ([GlimFs]::Exists($h) -ne 0 -and -not ($lockFailed | Where-Object { $_.StartsWith("$h (") })) { Add-LockFailed "$h (no deny that its new items would get, at the end of the run)" }
+    # Last: a target deleted and made again during the run (a file saved by
+    # replacing it) has no deny of its own, and a folder that appeared in a tree
+    # after the lock pass may pass none on (review L-1). Services do this all the
+    # time, so it is locked and checked again, up to 3 times; what is still
+    # without one then is a failure (review 3 M-1, I-5).
+    $late = 0
+    for ($np = 0; $np -le 3; $np++) {
+        $open = New-Object System.Collections.Generic.List[object]   # what has no deny: Path, Need, Tree
+        $unfin = New-Object System.Collections.Generic.List[string]
+        foreach ($t in $targets) {
+            $need = if ($t.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
+            $isTree = $t.Scope -eq 'tree'
+            if ([GlimFs]::Exists($t.Path) -ne 0 -and -not [GlimFs]::HasDeny($t.Path, $agentSid, [uint32]$need, $isTree)) { $open.Add([pscustomobject]@{ Path = $t.Path; Need = $need; Tree = $isTree }) }
+            if ($isTree) {
+                $fw = [GlimFs]::Walk($t.Path, 'nodeny', [string[]]@($agentSid), [uint32]$need, $null)
+                foreach ($u in $fw.Unfinished) { $unfin.Add($u) }
+                foreach ($h in $fw.Hits) {
+                    if ($def.Ok -and (Test-GlimUnder $h $GlimDefender)) { continue }
+                    if ([GlimFs]::Exists($h) -ne 0) { $open.Add([pscustomobject]@{ Path = $h; Need = $need; Tree = $true }) }
+                }
             }
         }
-        if ($lockFailed | Where-Object { $_.StartsWith("$($t.Path) (") }) { continue }   # listed already
-        if ([GlimFs]::Exists($t.Path) -ne 0 -and -not [GlimFs]::HasDeny($t.Path, $agentSid, [uint32]$need, $t.Scope -eq 'tree')) { Add-LockFailed "$($t.Path) (no deny on it at the end of the run)" }
+        if (-not $open.Count -and -not $unfin.Count) { break }
+        if ($np -eq 3) {
+            foreach ($o in $open) { if (-not ($lockFailed | Where-Object { $_.StartsWith("$($o.Path) (") })) { Add-LockFailed "$($o.Path) (no deny on it, or none its new items would get, at the end of the run)" } }
+            foreach ($u in $unfin) { Add-LockFailed "$u (last lock check not finished)" }
+            break
+        }
+        foreach ($o in $open) {
+            $rc = Lock-Item $o.Path ([uint32]$o.Need) $o.Tree
+            if ($rc -eq 0) { $late++ } elseif ($rc -ne -9) { Add-LockFailed "$($o.Path) ($(Get-LockWhy $rc))" }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($late) {
+        Write-Host "  locked $late item(s) that appeared during the run; verifying once more..."
+        $v = Get-GlimStillWritable -Sid $agentSid -Targets $targets
     }
     if ($lockFailed.Count) { $lockFailed | ForEach-Object { Write-Host "  NOT LOCKED: $_" -ForegroundColor Red } }
     if ($v.Unreadable.Count) { Write-Warning ("  $($v.Unreadable.Count) item(s) couldn't be read or listed (NOT verified), e.g. " + (($v.Unreadable | Select-Object -First 5) -join '; ')) }
     if ($v.Writable.Count) {
         $v.Writable | Select-Object -First 50 | ForEach-Object { Write-Host "  STILL WRITABLE: $_" -ForegroundColor Red }
-        throw "$($v.Writable.Count) item(s) are still writable by $AgentName after locking. No sandbox session until they're fixed (tell Claude the list; setup is safe to run again). An item $AgentName OWNS can't be locked by a deny (its owner may always change its permissions): those need their owner changed by hand."
+        throw "$($v.Writable.Count) item(s) are still writable by $AgentName after locking. No sandbox session until they're fixed (tell Claude the list; setup is safe to run again)."
     }
     if ($v.Unreadable.Count) { Write-Host "  checked: nothing readable in the locked folders is writable by it, but $($v.Unreadable.Count) item(s) were NOT verified (see above; check.ps1 will end INCOMPLETE until they are)" -ForegroundColor Yellow }
     else { Write-Host '  verified: nothing in the locked folders is writable by it' }
@@ -541,30 +567,11 @@ Step "8. Firewall: $AgentName may reach only the proxy on 127.0.0.1:$ProxyPort"
 $fwGroup = 'Glim agent sandbox'
 if (-not $agentSid) { Write-Host '  (after step 1 creates the user)' }
 else {
-    $lu = "D:(A;;CC;;;$agentSid)"
-    $below = $ProxyPort - 1; $above = $ProxyPort + 1
-    $fwWant = @(
-        @{ Name = 'GlimAgent-Out-NotThisPC'; Display = 'Glim agent: block outbound off this PC'; Dir = 'Outbound'; Proto = 'Any'
-           Remote = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'); Port = $null },
-        @{ Name = 'GlimAgent-Out-LoopTcp'; Display = 'Glim agent: block TCP on this PC except the proxy'; Dir = 'Outbound'; Proto = 'TCP'
-           Remote = @('127.0.0.0-127.255.255.255', '::1'); Port = @("1-$below", "$above-65535") },
-        @{ Name = 'GlimAgent-Out-LoopUdp'; Display = 'Glim agent: block UDP on this PC'; Dir = 'Outbound'; Proto = 'UDP'
-           Remote = @('127.0.0.0-127.255.255.255', '::1'); Port = $null },
-        @{ Name = 'GlimAgent-In'; Display = 'Glim agent: block inbound'; Dir = 'Inbound'; Proto = 'Any'; Remote = $null; Port = $null }
-    )
+    $fwWant = @(Get-GlimFirewallRules $ProxyPort)
+    $lu = Get-GlimFirewallUser $agentSid
     foreach ($w in $fwWant) {
         $have = Get-NetFirewallRule -Name $w.Name -ErrorAction SilentlyContinue
-        $same = $false
-        if ($have) {
-            $af = $have | Get-NetFirewallAddressFilter
-            $pf = $have | Get-NetFirewallPortFilter
-            $sf = $have | Get-NetFirewallSecurityFilter
-            $same = $have.Enabled -eq 'True' -and $have.Action -eq 'Block' -and "$($have.Direction)" -eq $w.Dir -and
-                "$($sf.LocalUser)" -eq $lu -and "$($pf.Protocol)" -eq $w.Proto -and
-                $(if ($w.Remote) { (@($af.RemoteAddress) -join ',') -eq ($w.Remote -join ',') } else { "$($af.RemoteAddress)" -eq 'Any' }) -and
-                $(if ($w.Port) { (@($pf.RemotePort) -join ',') -eq ($w.Port -join ',') } else { "$($pf.RemotePort)" -eq 'Any' })
-        }
-        if ($same) { Write-Host "  already set: $($w.Display)"; continue }
+        if ($have -and (Get-GlimFirewallDiff $have $w $agentSid) -eq '') { Write-Host "  already set: $($w.Display)"; continue }
         Act "firewall rule: $($w.Display)" {
             if ($have) { Remove-NetFirewallRule -Name $w.Name }
             $p = @{ Name = $w.Name; DisplayName = $w.Display; Group = $fwGroup; Direction = $w.Dir; Action = 'Block'; Protocol = $w.Proto; LocalUser = $lu; Profile = 'Any'; Enabled = 'True' }

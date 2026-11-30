@@ -17,8 +17,8 @@
 #     and name glim-agent's SID (read back);
 #   - direct connections (no proxy) to example.com, 1.1.1.1 and github.com
 #     all fail;
-#   - a connection to another port on 127.0.0.1 fails (your listener sees
-#     nothing);
+#   - a connection to another port on 127.0.0.1 or ::1 fails (your listeners
+#     see nothing);
 #   - through the proxy: example.com is refused; api.github.com,
 #     api.anthropic.com and `git ls-remote` on GitHub work, and the proxy
 #     logged each.
@@ -90,10 +90,10 @@ if (-not $SmokeOnly) {
 # ── The firewall rules (read back) ───────────────────────────────────────────
 $rules = @(Get-NetFirewallRule -Group $Group -ErrorAction SilentlyContinue)
 Report ($rules.Count -eq 4) "four '$Group' firewall rules (found $($rules.Count))"
-foreach ($r in $rules) {
-    $sec = $r | Get-NetFirewallSecurityFilter
-    $ok = $r.Enabled -eq 'True' -and $r.Action -eq 'Block' -and "$($sec.LocalUser)" -match [regex]::Escape($sid)
-    Report $ok ("rule '{0}': enabled, block, {1}, for {2}" -f $r.DisplayName, $r.Direction, $AgentName)
+foreach ($w in @(Get-GlimFirewallRules $Port)) {
+    $h = @($rules | Where-Object { $_.Name -eq $w.Name })
+    $diff = if ($h.Count -eq 1) { Get-GlimFirewallDiff $h[0] $w $sid } else { 'missing' }
+    Report ($diff -eq '') ("rule '{0}' is as setup makes it{1}" -f $w.Display, $(if ($diff) { " ($diff)" } else { '' }))
 }
 $prof = @(Get-NetFirewallProfile | Where-Object { -not $_.Enabled })
 Report ($prof.Count -eq 0) ('Windows Firewall on for every profile' + $(if ($prof.Count) { ' (off: ' + (($prof | ForEach-Object Name) -join ', ') + ')' } else { '' }))
@@ -120,6 +120,9 @@ $logStart = if (Test-Path -LiteralPath $log) { (Get-Item -LiteralPath $log).Leng
 $listener = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, 0)
 $listener.Start()
 $lport = $listener.LocalEndpoint.Port
+$listener6 = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::IPv6Loopback, 0)
+$listener6.Start()
+$lport6 = $listener6.LocalEndpoint.Port
 
 # ── The attempts, as glim-agent ──────────────────────────────────────────────
 $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
@@ -135,6 +138,7 @@ C 'direct-example' @('--noproxy', '*', 'https://example.com/')
 C 'direct-ip' @('--noproxy', '*', 'https://1.1.1.1/')
 C 'direct-github' @('--noproxy', '*', 'https://api.github.com/zen')
 C 'direct-loopback' @('--noproxy', '*', '--connect-timeout', '5', 'http://127.0.0.1:$lport/')
+C 'direct-loopback6' @('--noproxy', '*', '--connect-timeout', '5', 'http://[::1]:$lport6/')
 C 'proxy-example' @('-x', '$px', '--proxytunnel', 'https://example.com/')
 C 'proxy-github' @('-x', '$px', '--proxytunnel', 'https://api.github.com/zen')
 C 'proxy-anthropic' @('-x', '$px', '--proxytunnel', 'https://api.anthropic.com/')
@@ -174,17 +178,17 @@ try {
     if (`$back -eq 'glim' -and -not [IO.File]::Exists(`$f)) { 'file=PASS written, read back, deleted' } else { 'file=FAIL read back something else' }
 } catch { "file=FAIL `$(`$_.Exception.Message -replace '\s+', ' ')" }
 "@
-$res = @{}; $smoke = @{}; $reached = $false
+$res = @{}; $smoke = @{}; $reached = $false; $reached6 = $false
 try {
     if (-not $SmokeOnly) {
         Write-Host "  running the network attempts as $AgentName (about a minute)..."
-        $res = Invoke-AsAgent $probeScript 240 @('direct-example', 'direct-ip', 'direct-github', 'direct-loopback', 'proxy-example', 'proxy-github', 'proxy-anthropic', 'git', 'dns')
-        $reached = $listener.Pending()
+        $res = Invoke-AsAgent $probeScript 240 @('direct-example', 'direct-ip', 'direct-github', 'direct-loopback', 'direct-loopback6', 'proxy-example', 'proxy-github', 'proxy-anthropic', 'git', 'dns')
+        $reached = $listener.Pending(); $reached6 = $listener6.Pending()
     }
     Write-Host "  running the tools as $AgentName in $work..."
     $smoke = Invoke-AsAgent $smokeScript 180 @('who', 'cwd', 'claude', 'git', 'node', 'ls-remote', 'file') -Profile_
 } finally {
-    $listener.Stop()
+    $listener.Stop(); $listener6.Stop()
     if ($started) { Stop-Process -Id $started.Id -Force -ErrorAction SilentlyContinue }
 }
 
@@ -205,11 +209,12 @@ if ($SmokeOnly) {
 Report ($res.Count -ge 8) "the probe ran as $AgentName and answered ($($res.Count) results)"
 function Code([string]$k) { if ($res.ContainsKey($k)) { $res[$k] } else { 'none' } }
 # curl: exit 0 = it got an HTTP answer; a blocked connect is 7 (refused) or 28 (timeout).
-foreach ($k in 'direct-example', 'direct-ip', 'direct-github', 'direct-loopback') {
+foreach ($k in 'direct-example', 'direct-ip', 'direct-github', 'direct-loopback', 'direct-loopback6') {
     $c = Code $k
     Report ($c -ne 'none' -and -not $c.StartsWith('0:')) "$k blocked (curl $c)"
 }
 Report (-not $reached) "your listener on 127.0.0.1:$lport saw no connection from $AgentName"
+Report (-not $reached6) "your listener on [::1]:$lport6 saw no connection from $AgentName"
 $pe = Code 'proxy-example'
 Report ($pe -ne 'none' -and $pe.EndsWith(':403')) "proxy refuses example.com (curl $pe)"
 Report ((Code 'proxy-github') -like '0:200:200') "api.github.com through the proxy ($(Code 'proxy-github'))"

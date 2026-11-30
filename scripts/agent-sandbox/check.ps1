@@ -218,6 +218,8 @@ foreach ($p in (Get-GlimPathFolders)) { $mustNotWrite[$p.ToLowerInvariant()] = $
 foreach ($p in (Get-GlimMissingPathParents)) { $mustNotWrite[$p.ToLowerInvariant()] = $p }
 foreach ($p in (Get-GlimPathAncestors)) { $mustNotWrite[$p.ToLowerInvariant()] = $p }
 foreach ($p in (Get-GlimPathFiles)) { $mustNotWrite[$p.ToLowerInvariant()] = $p }
+$inBox = @(Get-GlimPathInSandbox $sid)
+Report ($inBox.Count -eq 0) ('no PATH entry leads into a folder it may write' + $(if ($inBox.Count) { ': ' + ($inBox -join '; ') } else { '' }))
 foreach ($x in $GlimPathUnresolved) {
     Write-Host "NOT VERIFIED  PATH entry that doesn't resolve to a real folder: $x" -ForegroundColor Yellow
     $script:incomplete = $true
