@@ -28,6 +28,7 @@ if ($TestBase) { $base = $TestBase }
 $staging = Join-Path $dir 'staging'
 $dest = Join-Path $dir 'claude.exe'
 $logFile = Join-Path $dir 'update.log'
+$markFile = Join-Path $dir 'newest.txt'   # the newest version ever installed here: never below it, even if claude.exe is missing
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $res = [ordered]@{ ok = $false; asked = ''; old = ''; version = ''; sha256 = ''; error = ''; at = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') }
 
@@ -52,6 +53,11 @@ function Get-Url([string]$url, [IO.Stream]$to, [long]$max) {
 
 try {
     foreach ($f in @(Get-ChildItem -LiteralPath $staging -Force)) { [IO.File]::Delete($f.FullName) }
+    # Left by a run that was cut off between the two moves: put it back.
+    if (-not (Test-Path -LiteralPath $dest)) {
+        $left = @(Get-ChildItem -LiteralPath $dir -Filter 'claude-old-*.exe' -Force | Sort-Object LastWriteTimeUtc -Descending)
+        if ($left.Count) { [IO.File]::Move($left[0].FullName, $dest) }
+    }
     foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'claude-*.exe' -Force)) { try { [IO.File]::Delete($f.FullName) } catch { } }   # an old one still running stays until next time
 
     # The version asked for (condition 2).
@@ -67,6 +73,11 @@ try {
     if ($v.Length -gt 17 -or $v -cnotmatch '\A[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\z') { throw 'the version asked for is not digits.digits.digits' }
     $res.asked = $v
     $res.old = Get-PlainVersion $dest
+    if (Test-Path -LiteralPath $markFile) {
+        $mark = [IO.File]::ReadAllText($markFile).Trim()
+        if ($mark -cnotmatch '\A[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\z') { throw 'newest.txt is damaged (tools.ps1 -Remove, then install again)' }
+        if ([version]$mark -gt [version]$v) { throw "refused: $v is older than $mark, installed here before" }
+    }
     if ($res.old -and [version]$res.old -gt [version]$v) { throw "refused: $v is older than the installed $($res.old)" }
 
     # Anthropic's manifest for it.
@@ -94,10 +105,13 @@ try {
         # permissions: users may run it, only admins change it), then swapped.
         $new = Join-Path $dir ('claude-' + [guid]::NewGuid().ToString('N') + '.exe')
         [IO.File]::Copy($t, $new); [IO.File]::Delete($t)
-        if (Test-Path -LiteralPath $dest) { [IO.File]::Move($dest, (Join-Path $dir ('claude-old-' + [guid]::NewGuid().ToString('N') + '.exe'))) }   # works while it runs
-        [IO.File]::Move($new, $dest)
+        $old = Join-Path $dir ('claude-old-' + [guid]::NewGuid().ToString('N') + '.exe')
+        $had = Test-Path -LiteralPath $dest
+        if ($had) { [IO.File]::Move($dest, $old) }   # works while it runs
+        try { [IO.File]::Move($new, $dest) } catch { if ($had) { [IO.File]::Move($old, $dest) }; throw }
         if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne $want) { throw 'the installed copy differs from what was checked' }
     }
+    [IO.File]::WriteAllText($markFile, $v)
     $res.ok = $true; $res.version = $v; $res.sha256 = $want
 } catch { $res.error = ($_.Exception.Message -replace '[^\x20-\x7e]', '?') }
 finally { foreach ($f in @(Get-ChildItem -LiteralPath $staging -Force -ErrorAction SilentlyContinue)) { try { [IO.File]::Delete($f.FullName) } catch { } } }
