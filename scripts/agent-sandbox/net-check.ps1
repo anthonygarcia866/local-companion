@@ -25,11 +25,20 @@
 # DNS lookups are reported, not failed: Windows' DNS Client service makes
 # them, not glim-agent, so the firewall can't stop them (plan §2: GitHub is
 # reachable anyway, so a lookup carries out nothing GitHub couldn't).
+# And the smoke test (owner 2026-11-29), as glim-agent in C:\GlimAgent\work:
+# claude --version, git --version, node --version, git ls-remote on a public
+# repo (through the proxy), a small file written, read back and deleted. Each
+# PASS or FAIL. If one fails because of our locks, only what it needs to READ
+# is loosened, never write, and never the deny on the owner's profile.
+# The probes are script files glim-agent can read but not change (Windows caps
+# a command line at 1,024 characters when starting a process as another user).
 # Nothing is changed (a proxy started for the check is stopped after).
-param([int]$Port = 47643)
+param([int]$Port = 47643, [switch]$SmokeOnly)   # -SmokeOnly: just the tools, before the firewall rules exist
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
 . (Join-Path $PSScriptRoot 'cred.ps1')
+. (Join-Path $PSScriptRoot 'targets.ps1')
+. (Join-Path $PSScriptRoot 'authz.ps1')
 $AgentName = 'glim-agent'
 $Group = 'Glim agent sandbox'
 $fail = 0; $checked = 0
@@ -41,7 +50,34 @@ function Report([bool]$ok, [string]$what) {
 $u = Get-LocalUser -Name $AgentName -ErrorAction SilentlyContinue
 if (-not $u) { throw "$AgentName doesn't exist: run setup.ps1 first." }
 $sid = $u.SID.Value
+if (-not $u.Enabled) { throw "$AgentName is disabled (a setup.ps1 run stopped part way: run it again with -EnableAgent)." }
+$plain = Read-GlimCredential 'Glim/AgentUserPassword'
+if (-not $plain) { throw 'Glim/AgentUserPassword is not in your Credential Manager.' }
+$cred = New-Object Management.Automation.PSCredential (".\$AgentName", (ConvertTo-SecureString $plain -AsPlainText -Force))
+$plain = $null
+$work = 'C:\GlimAgent\work'
+$psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+# Runs $code as glim-agent in its work folder; returns its name=value lines.
+function Invoke-AsAgent([string]$code, [int]$seconds) {
+    $meSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $f = Join-Path $work ('.glim-probe-' + [guid]::NewGuid().ToString('N') + '.ps1')
+    $out = Join-Path $env:TEMP ('glim-netprobe-' + [guid]::NewGuid().ToString('N') + '.txt')
+    $r = @{}
+    try {
+        $fs = [IO.File]::Open($f, 'CreateNew', 'Write', 'None'); $fs.Close()
+        # read and run only, for glim-agent: set while empty, then filled
+        $rc = [GlimFs]::SetDaclSddl($f, "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$meSid)(A;;0x1200a9;;;$sid)")
+        if ($rc -ne 0) { throw "couldn't protect the probe (error $rc)" }
+        [IO.File]::WriteAllText($f, $code, (New-Object Text.UTF8Encoding $true))
+        $p = Start-Process -FilePath $psExe -ArgumentList '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $f -Credential $cred -LoadUserProfile -WorkingDirectory $work -WindowStyle Hidden -RedirectStandardOutput $out -PassThru
+        if (-not $p.WaitForExit($seconds * 1000)) { try { $p.Kill() } catch { }; $r['timeout'] = "after $seconds s" }
+        foreach ($line in @(Get-Content -LiteralPath $out -ErrorAction SilentlyContinue)) { $k, $v = $line -split '=', 2; if ($v) { $r[$k] = $v } }
+    } catch { $r['error'] = $_.Exception.Message }
+    finally { Remove-Item -LiteralPath $f, $out -Force -ErrorAction SilentlyContinue }
+    $r
+}
 
+if (-not $SmokeOnly) {
 # ── The firewall rules (read back) ───────────────────────────────────────────
 $rules = @(Get-NetFirewallRule -Group $Group -ErrorAction SilentlyContinue)
 Report ($rules.Count -eq 4) "four '$Group' firewall rules (found $($rules.Count))"
@@ -52,6 +88,7 @@ foreach ($r in $rules) {
 }
 $prof = @(Get-NetFirewallProfile | Where-Object { -not $_.Enabled })
 Report ($prof.Count -eq 0) ('Windows Firewall on for every profile' + $(if ($prof.Count) { ' (off: ' + (($prof | ForEach-Object Name) -join ', ') + ')' } else { '' }))
+}
 
 # ── The proxy ────────────────────────────────────────────────────────────────
 $log = Join-Path $env:LOCALAPPDATA 'Glim\agent-proxy.log'
@@ -100,27 +137,60 @@ if ('$git') {
 `$d = try { [Net.Dns]::GetHostAddresses('example.com').Count } catch { 0 }
 "dns=`$d"
 "@
-$enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probeScript))
-$plain = Read-GlimCredential 'Glim/AgentUserPassword'
-if (-not $plain) { throw 'Glim/AgentUserPassword is not in your Credential Manager.' }
-$cred = New-Object Management.Automation.PSCredential (".\$AgentName", (ConvertTo-SecureString $plain -AsPlainText -Force))
-$plain = $null
-$out = Join-Path $env:TEMP ('glim-netprobe-' + [guid]::NewGuid().ToString('N') + '.txt')
-$res = @{}
+$smokeScript = @"
+`$ErrorActionPreference = 'Continue'
+"who=`$([Environment]::UserName)"
+"cwd=`$((Get-Location).Path)"
+function Tool([string]`$key, [string]`$name, [string[]]`$a) {
+    `$c = Get-Command `$name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not `$c) { "`$key=FAIL not found on its PATH"; return }
+    try {
+        `$o = & `$c.Source @a 2>&1 | Out-String
+        `$t = ((`$o -split "``r?``n") | Where-Object { `$_.Trim() } | Select-Object -First 1)
+        if (`$LASTEXITCODE -eq 0 -and `$t) { "`$key=PASS `$t" } else { "`$key=FAIL exit `$LASTEXITCODE `$t (`$(`$c.Source))" }
+    } catch { "`$key=FAIL `$(`$_.Exception.Message -replace '\s+', ' ')" }
+}
+Tool 'claude' 'claude' @('--version')
+Tool 'git' 'git' @('--version')
+Tool 'node' 'node' @('--version')
+`$env:GIT_TERMINAL_PROMPT = '0'
+Tool 'ls-remote' 'git' @('-c', 'http.proxy=$px', 'ls-remote', 'https://github.com/git/git', 'HEAD')
 try {
-    Write-Host "  running the attempts as $AgentName (about a minute)..."
-    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    Start-Process -FilePath $ps -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $enc -Credential $cred -WorkingDirectory 'C:\GlimAgent\work' -WindowStyle Hidden -RedirectStandardOutput $out -Wait
-    foreach ($line in @(Get-Content -LiteralPath $out -ErrorAction SilentlyContinue)) {
-        $k, $v = $line -split '=', 2
-        if ($v) { $res[$k] = $v }
+    `$f = Join-Path (Get-Location).Path ('smoke-' + [guid]::NewGuid().ToString('N') + '.txt')
+    [IO.File]::WriteAllText(`$f, 'glim')
+    `$back = [IO.File]::ReadAllText(`$f)
+    [IO.File]::Delete(`$f)
+    if (`$back -eq 'glim' -and -not [IO.File]::Exists(`$f)) { 'file=PASS written, read back, deleted' } else { 'file=FAIL read back something else' }
+} catch { "file=FAIL `$(`$_.Exception.Message -replace '\s+', ' ')" }
+"@
+$res = @{}; $smoke = @{}; $reached = $false
+try {
+    if (-not $SmokeOnly) {
+        Write-Host "  running the network attempts as $AgentName (about a minute)..."
+        $res = Invoke-AsAgent $probeScript 240
+        $reached = $listener.Pending()
     }
-    $reached = $listener.Pending()
+    Write-Host "  running the tools as $AgentName in $work..."
+    $smoke = Invoke-AsAgent $smokeScript 180
 } finally {
-    Remove-Item $out -Force -ErrorAction SilentlyContinue
     $listener.Stop()
     if ($started) { Stop-Process -Id $started.Id -Force -ErrorAction SilentlyContinue }
 }
+
+# ── The smoke test ───────────────────────────────────────────────────────────
+foreach ($k in 'error', 'timeout') { if ($smoke.ContainsKey($k)) { Write-Host "      $k`: $($smoke[$k])" -ForegroundColor Red } }
+Report ($smoke['who'] -eq $AgentName -and $smoke['cwd'] -eq $work) "the smoke test ran as $AgentName in $work (as '$($smoke['who'])' in '$($smoke['cwd'])')"
+foreach ($k in @(@('claude', 'claude --version'), @('git', 'git --version'), @('node', 'node --version'), @('ls-remote', 'git ls-remote on a public GitHub repo (through the proxy)'), @('file', 'a file in its work folder'))) {
+    $v = if ($smoke.ContainsKey($k[0])) { $smoke[$k[0]] } else { 'FAIL no answer' }
+    Report ($v -like 'PASS*') "$($k[1]): $($v -replace '^(PASS|FAIL) ', '')"
+}
+if ($SmokeOnly) {
+    Write-Host ''
+    if ($fail) { Write-Host "$fail of $checked smoke check(s) failed." -ForegroundColor Red; exit 1 }
+    Write-Host "All $checked smoke checks passed." -ForegroundColor Green; exit 0
+}
+
+# ── The network ──────────────────────────────────────────────────────────────
 Report ($res.Count -ge 8) "the probe ran as $AgentName and answered ($($res.Count) results)"
 function Code([string]$k) { if ($res.ContainsKey($k)) { $res[$k] } else { 'none' } }
 # curl: exit 0 = it got an HTTP answer; a blocked connect is 7 (refused) or 28 (timeout).
