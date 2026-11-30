@@ -175,12 +175,12 @@ function Get-GlimPathHops([string]$Path) {
     $cur = [IO.Path]::GetFullPath($Path)
     for ($n = 0; $n -lt 64; $n++) {
         $cur
-        # A drive letter that is really a folder (SUBST) or a share.
+        # A drive letter that is really a folder (SUBST; its folder may go
+        # through links of its own) or a share: can't be told.
         $rt = $cur.Substring(0, 3)
         if ([GlimFs]::Exists($rt) -eq 0) { if ($end) { Lost }; return }
         $rr = [GlimAuthz]::FinalPath($rt)
-        if (-not $rr -or $rr -notmatch '^[A-Za-z]:\\') { Lost; return }
-        if ($rr.TrimEnd('\') -ine $rt.TrimEnd('\')) { $cur = $rr.TrimEnd('\') + '\' + $cur.Substring(3); continue }
+        if (-not $rr -or $rr.TrimEnd([char]92) -ine $rt.TrimEnd([char]92)) { Lost; return }
         $at = $cur.Substring(0, 3)
         $parts = @($cur.Substring(3) -split '\\' | Where-Object { $_ })
         $next = $null
