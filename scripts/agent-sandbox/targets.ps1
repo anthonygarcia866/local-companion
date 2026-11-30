@@ -166,37 +166,48 @@ function Get-GlimPathAncestors {
 # on $GlimPathUnresolved. Needs authz.ps1.
 function Get-GlimPathHops([string]$Path) {
     function Lost { if (-not $GlimPathUnresolved.Contains($Path)) { $GlimPathUnresolved.Add($Path) } }
+    # Plain text only: what .NET would trim or rewrite, Windows may not.
+    function Plain([string]$t) { -not ($t -match '/|[\x00-\x1f"<>|?*]' -or $t.IndexOf(':', 2) -ge 0 -or ($t -split '\\' | Where-Object { $_ -notin '', '.', '..' -and $_ -match '[ .]$' })) }
     if ($Path -notmatch '^[A-Za-z]:\\') { Lost; return }   # a share: may be this PC, can't be told
+    if (-not (Plain $Path)) { Lost; return }
+    # What Windows itself opens for it (null = nothing there): the hops must end there too.
+    $end = [GlimAuthz]::FinalPath([IO.Path]::GetFullPath($Path))
     $cur = [IO.Path]::GetFullPath($Path)
     for ($n = 0; $n -lt 64; $n++) {
         $cur
+        # A drive letter that is really a folder (SUBST) or a share.
+        $rt = $cur.Substring(0, 3)
+        if ([GlimFs]::Exists($rt) -eq 0) { if ($end) { Lost }; return }
+        $rr = [GlimAuthz]::FinalPath($rt)
+        if (-not $rr -or $rr -notmatch '^[A-Za-z]:\\') { Lost; return }
+        if ($rr.TrimEnd('\') -ine $rt.TrimEnd('\')) { $cur = $rr.TrimEnd('\') + '\' + $cur.Substring(3); continue }
         $at = $cur.Substring(0, 3)
         $parts = @($cur.Substring(3) -split '\\' | Where-Object { $_ })
         $next = $null
         for ($i = 0; $i -lt $parts.Count; $i++) {
             $p = $at.TrimEnd('\') + '\' + $parts[$i]
             $st = [GlimFs]::Exists($p)
-            if ($st -eq 0) { return }          # not there (yet): nothing further to pass through
+            if ($st -eq 0) { if ($end) { Lost }; return }   # not there (yet): nothing further to pass through
             if ($st -ne 1) { Lost; return }
             if ([GlimFs]::IsLink($p)) {
                 $real = [GlimAuthz]::FinalPath($at)
                 if (-not $real) { Lost; return }
                 $real.TrimEnd('\') + '\' + $parts[$i]
-                $to = [GlimFs]::LinkTarget($p)
+                $rel = $false; $dos = $false
+                $to = [GlimFs]::LinkTarget($p, [ref]$rel, [ref]$dos)
                 if (-not $to) { Lost; return }
-                if ($to -notmatch '^[A-Za-z]:\\') {
-                    if ($to -match '^[A-Za-z]:|^\\\\|^Volume\{' -or $to -match '^\\\?') { Lost; return }
-                    # A relative link: from its own real folder (\x = that drive's root).
-                    $to = if ($to.StartsWith('\')) { $real.Substring(0, 2) + $to } else { $real.TrimEnd('\') + '\' + $to }
-                    if ($to -notmatch '^[A-Za-z]:\\') { Lost; return }
-                }
+                # Relative only if the link says so: from its own real folder (\x =
+                # that drive's root). Anything else must be a plain drive path.
+                if ($rel -and -not $dos) { $to = if ($to.StartsWith('\')) { $real.Substring(0, 2) + $to } else { $real.TrimEnd('\') + '\' + $to } }
+                elseif ($rel -or -not $dos -or @($to -split '\\' | Where-Object { $_ -in '.', '..' }).Count) { Lost; return }
+                if ($to -notmatch '^[A-Za-z]:\\' -or $to -match '^[A-Za-z]:\\\\' -or -not (Plain $to)) { Lost; return }
                 $rest = @($parts | Select-Object -Skip ($i + 1)) -join '\'
                 $next = [IO.Path]::GetFullPath($(if ($rest) { $to.TrimEnd('\') + '\' + $rest } else { $to }))
                 break
             }
             $at = $p
         }
-        if (-not $next) { return }
+        if (-not $next) { if ([GlimAuthz]::FinalPath($cur) -ine $end) { Lost }; return }
         $cur = $next
     }
     Lost   # too many links

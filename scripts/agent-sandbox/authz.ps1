@@ -511,7 +511,11 @@ public static class GlimFs {
     // Where a junction / mount point / symlink points, read from the link
     // itself (works when the target is gone). null if it isn't one or can't
     // be read. A relative symlink's target comes back as stored (relative).
-    public static string LinkTarget(string path) {
+    public static string LinkTarget(string path) { bool rel, dos; return LinkTarget(path, out rel, out dos); }
+    // The same; `relative` = the link itself says so (a symlink's flag, never
+    // guessed from the text); `dos` = the target is stored as \??\ ...
+    public static string LinkTarget(string path, out bool relative, out bool dos) {
+        relative = false; dos = false;
         IntPtr h = CreateFileW(Raw(path), 0, 7, IntPtr.Zero, 3, BACKUP | REPARSE, IntPtr.Zero);
         if (h == BAD) return null;
         IntPtr buf = Marshal.AllocHGlobal(16384);
@@ -523,9 +527,11 @@ public static class GlimFs {
             if (tag == 0xA0000003) pathStart = 16;        // junction / mount point
             else if (tag == 0xA000000C) pathStart = 20;   // symlink (has a 4-byte Flags field first)
             else return null;
+            if (tag == 0xA000000C) relative = (Marshal.ReadInt32(buf, 16) & 1) != 0;
             int subOff = Marshal.ReadInt16(buf, 8), subLen = Marshal.ReadInt16(buf, 10);
             int prOff = Marshal.ReadInt16(buf, 12), prLen = Marshal.ReadInt16(buf, 14);
             string sub = Marshal.PtrToStringUni(new IntPtr(buf.ToInt64() + pathStart + subOff), subLen / 2);
+            dos = sub.StartsWith(@"\??\");
             if (sub.StartsWith(@"\??\UNC\")) return @"\\" + sub.Substring(8);
             if (sub.StartsWith(@"\??\")) return sub.Substring(4);
             // Only the stored target counts, never the display name (review:
