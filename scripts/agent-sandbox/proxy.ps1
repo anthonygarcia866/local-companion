@@ -7,6 +7,9 @@
 # interception: it never sees what goes through):
 #   github.com, api.github.com, codeload.github.com,
 #   objects.githubusercontent.com, api.anthropic.com
+# It can't see inside a tunnel, so one to an allowed host could ask that host's
+# servers for another site they serve (GitHub's own others); accepted, the
+# hosts' owners are who we trust here (review L4).
 # Anything else is refused: other methods, other ports, other hosts, IP
 # literals, and a host whose DNS answer is on this PC or the local network
 # (DNS rebinding to your router or a LAN device).
@@ -76,14 +79,20 @@ public static class GlimProxy {
             if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return false;
             if (b[0] == 192 && b[1] == 168) return false;
             if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return false;
+            if (b[0] == 192 && b[1] == 0 && b[2] == 0) return false;          // 192.0.0.0/24
+            if (b[0] == 198 && (b[1] == 18 || b[1] == 19)) return false;      // 198.18.0.0/15
             return true;
         }
         if (a.AddressFamily == AddressFamily.InterNetworkV6) {
             if (a.IsIPv6LinkLocal || a.IsIPv6SiteLocal || a.IsIPv6Multicast || a.IsIPv4MappedToIPv6) return false;
             byte[] b = a.GetAddressBytes();
             if ((b[0] & 0xFE) == 0xFC) return false;          // fc00::/7
-            bool zero = true; foreach (byte x in b) if (x != 0) { zero = false; break; }
-            if (zero) return false;
+            // Forms that carry an IPv4 address inside (any IPv4, the LAN's too).
+            bool zero = true; for (int i = 0; i < 12; i++) if (b[i] != 0) { zero = false; break; }
+            if (zero) return false;                           // ::/96 (and ::)
+            if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B) return false;   // 64:ff9b::/32, NAT64
+            if (b[0] == 0x20 && b[1] == 0x02) return false;   // 2002::/16, 6to4
+            if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0) return false;         // 2001::/32, Teredo
             return true;
         }
         return false;
@@ -133,13 +142,14 @@ public static class GlimProxy {
             s.NoDelay = true;
             NetworkStream ss = s.GetStream();
             Send(cs, "200 Connection Established");
-            cs.ReadTimeout = IdleMs; ss.ReadTimeout = IdleMs;
+            // One clock for both directions (review L3): a long answer with
+            // nothing going up stays open; only both quiet for IdleMs ends it.
             long up = 0, down = 0;
-            var t = new Thread(() => { up = Pump(cs, ss); try { s.Client.Shutdown(SocketShutdown.Send); } catch { } });
+            var last = new Clock();
+            var t = new Thread(() => { up = Pump(c.Client, s.Client, last); });
             t.IsBackground = true; t.Start();
-            down = Pump(ss, cs);
-            try { c.Client.Shutdown(SocketShutdown.Send); } catch { }
-            t.Join(IdleMs);
+            down = Pump(s.Client, c.Client, last);
+            t.Join(IdleMs + 5000);
             s.Close();
             Log("allowed " + asked + " up=" + up + " down=" + down);
         } catch (Exception e) {
@@ -165,9 +175,27 @@ public static class GlimProxy {
         return null;
     }
 
-    static long Pump(Stream from, Stream to) {
+    sealed class Clock { public long At = DateTime.UtcNow.Ticks; public volatile bool Broken; }
+    // Copies until the sender is done (then only that half is closed), either
+    // side breaks, or neither direction has moved for IdleMs. Waits with Poll:
+    // a receive that timed out would leave the socket unusable.
+    static long Pump(Socket from, Socket to, Clock last) {
         var buf = new byte[65536]; long total = 0;
-        try { int r; while ((r = from.Read(buf, 0, buf.Length)) > 0) { to.Write(buf, 0, r); total += r; } } catch { }
+        try {
+            from.ReceiveTimeout = 0;
+            while (!last.Broken) {
+                if (!from.Poll(1000000, SelectMode.SelectRead)) {
+                    if (DateTime.UtcNow.Ticks - Interlocked.Read(ref last.At) > (long)IdleMs * 10000) { last.Broken = true; break; }
+                    continue;
+                }
+                int r = from.Receive(buf);
+                if (r <= 0) break;
+                int sent = 0; while (sent < r) sent += to.Send(buf, sent, r - sent, SocketFlags.None);
+                total += r;
+                Interlocked.Exchange(ref last.At, DateTime.UtcNow.Ticks);
+            }
+        } catch { last.Broken = true; }
+        try { to.Shutdown(SocketShutdown.Send); } catch { }
         return total;
     }
 

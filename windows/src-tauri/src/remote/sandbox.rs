@@ -2,10 +2,12 @@
 // §7). Apps recreate folders (C:\OneDriveTemp lost its lock that way), so the
 // sandbox setup.ps1 made is proven again, never assumed:
 //   - when a lease is granted (exec::on_lease_answer): a failure goes to
-//     Remote activity as `sandbox-check-failed`, with a phone ping;
+//     Remote activity as `sandbox-check-failed`, with a Windows notification;
 //   - before Glim starts any glim-agent session (sandbox PR 6 calls `gate`,
 //     whose refusal is `sandbox-check-failed`);
-//   - once a day (`watch_daily`): the phone is pinged only on a failure.
+//   - once a day (`watch_daily`): a Windows notification only on a failure.
+// Nothing about it leaves this PC (owner 2026-12-01: no Pushover; Muse will
+// forward failures later). One check at a time in this process.
 //
 // The check is scripts/agent-sandbox/quick-check.ps1 (with the authz.ps1 and
 // targets.ps1 it needs), compiled INTO glim.exe: written to
@@ -103,9 +105,14 @@ fn dir() -> PathBuf {
     crate::settings::local_dir().join("sandbox-check")
 }
 
+/// One check at a time (review L6): two at once would write the scripts under
+/// each other and repair the same folder twice.
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Runs the quick check now (with repair), on this thread.
 #[cfg(windows)]
 pub fn run() -> Outcome {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let script = match install(&dir()) {
         Ok(p) => p,
         Err(e) => return Outcome::broken(&e),
@@ -136,23 +143,26 @@ pub fn gate(client: &str, now: i64) -> Result<(), super::Rejection> {
     Err(super::Rejection::SandboxCheckFailed)
 }
 
-static PING: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+/// The Windows notification's text: fixed, never a path or what was found
+/// (that stays in Remote activity).
+pub const ALERT: &str = "Glim's agent sandbox check failed: agent sessions stay off. See Settings, Remote activity.";
 
-/// The app's phone ping for a failed check (phone::Kind::SandboxCheck: a
-/// fixed text, through Settings → Phone like every other ping).
-pub fn set_ping(f: Box<dyn Fn() + Send + Sync>) {
-    let _ = PING.set(f);
+static ALERTER: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
+
+/// The app's Windows notification for a failed check.
+pub fn set_alert(f: Box<dyn Fn() + Send + Sync>) {
+    let _ = ALERTER.set(f);
 }
 
-fn ping() {
-    if let Some(f) = PING.get() {
+fn alert() {
+    if let Some(f) = ALERTER.get() {
         f();
     }
 }
 
 /// After a lease was granted: the check on a thread of its own; a failure
 /// (or a lock put back) goes to Remote activity under the client's name, and
-/// a failure also to the phone.
+/// a failure also shows the notification.
 pub fn after_lease(client: String) {
     let _ = std::thread::Builder::new().name("sandbox-check".into()).spawn(move || {
         let o = run();
@@ -160,8 +170,8 @@ pub fn after_lease(client: String) {
         crate::log::line(format!("sandbox: lease check {}", if o.ok { "passed" } else { "FAILED" }));
         if !o.ok {
             super::with(|g| g.note_lease(&client, "sandbox-check-failed", &o.summary(), now));
-            if daily_wants_ping(&o) {
-                ping(); // a sandbox never set up: noted, no ping (its sessions are refused anyway)
+            if wants_alert(&o) {
+                alert(); // a sandbox never set up: noted, no notification (its sessions are refused anyway)
             }
         } else if !o.repaired.is_empty() {
             super::with(|g| g.note_lease(&client, "sandbox-repaired", &o.summary(), now));
@@ -169,14 +179,14 @@ pub fn after_lease(client: String) {
     });
 }
 
-/// What the daily check does with a result: note it, and ping or not. Only a
-/// sandbox that exists is reported; one never set up stays quiet.
-pub fn daily_wants_ping(o: &Outcome) -> bool {
+/// Whether a result shows the notification: a failure of a sandbox that exists;
+/// one never set up stays quiet.
+pub fn wants_alert(o: &Outcome) -> bool {
     o.installed && !o.ok
 }
 
 /// The daily check's thread: first ~10 minutes after Glim starts, then every
-/// 24 hours. A failure: Remote activity + a phone ping (once per failing run).
+/// 24 hours. A failure: Remote activity + the notification (once per failing run).
 pub fn watch_daily() {
     let _ = std::thread::Builder::new().name("sandbox-daily".into()).spawn(move || {
         std::thread::sleep(FIRST_AFTER);
@@ -191,8 +201,8 @@ pub fn watch_daily() {
                     super::with(|g| g.note_lease("", "sandbox-repaired", &o.summary(), now));
                 }
             }
-            if daily_wants_ping(&o) {
-                ping();
+            if wants_alert(&o) {
+                alert();
             }
             std::thread::sleep(DAILY);
         }
@@ -227,10 +237,10 @@ mod tests {
     }
 
     #[test]
-    fn daily_pings_only_on_a_failure_of_an_existing_sandbox() {
-        assert!(!daily_wants_ping(&Outcome { ok: true, installed: true, ..Default::default() }));
-        assert!(!daily_wants_ping(&Outcome { ok: false, installed: false, ..Default::default() }));
-        assert!(daily_wants_ping(&Outcome { ok: false, installed: true, ..Default::default() }));
+    fn only_a_failure_of_an_existing_sandbox_shows_a_notification() {
+        assert!(!wants_alert(&Outcome { ok: true, installed: true, ..Default::default() }));
+        assert!(!wants_alert(&Outcome { ok: false, installed: false, ..Default::default() }));
+        assert!(wants_alert(&Outcome { ok: false, installed: true, ..Default::default() }));
     }
 
     #[test]
@@ -241,6 +251,17 @@ mod tests {
         assert!(s.ends_with("(1 lock(s) put back)"), "{s}");
         let long = Outcome { failures: vec!["x\n".repeat(1000)], ..Default::default() };
         assert!(long.summary().chars().count() <= 600 && !long.summary().contains('\n'));
+    }
+
+    /// Owner 2026-12-01: a failed check is told on this PC, never through the
+    /// phone service.
+    #[test]
+    fn a_failed_check_never_uses_the_phone() {
+        let me = include_str!("sandbox.rs");
+        for word in [concat!("phone", "::"), concat!("push", "_request"), concat!("net", "::")] {
+            assert!(!me.contains(word), "{word}");
+        }
+        assert!(ALERT.chars().count() < 256, "a Windows notification cuts longer text");
     }
 
     #[test]

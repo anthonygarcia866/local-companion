@@ -217,6 +217,27 @@ $sys32 = Join-Path $env:SystemRoot 'System32'
 # glim-agent only (sessions get the same, plan §7 step 6). The certificate
 # itself is still checked in full.
 $gitTls = 'http.schannelCheckRevoke=best-effort'
+# Run as glim-agent by the probe, and as you first: a try that fails for you
+# too proves nothing.
+$udpCode = @'
+function U([string]$h, [int]$p, [bool]$answer) {
+    $a = [Net.IPAddress]::Parse($h); $u = New-Object Net.Sockets.UdpClient ($a.AddressFamily)
+    try {
+        $u.Client.ReceiveTimeout = 3000
+        $q = [byte[]](0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7) + [Text.Encoding]::ASCII.GetBytes('example') + [byte[]](3, 0x63, 0x6f, 0x6d, 0, 0, 1, 0, 1)
+        $u.Connect($a, $p); [void]$u.Send($q, $q.Length)
+        if (-not $answer) { return 'sent' }
+        $ep = New-Object Net.IPEndPoint ([Net.IPAddress]::Any, 0); [void]$u.Receive([ref]$ep); return 'ANSWERED'
+    } catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; if ($e -is [Net.Sockets.SocketException]) { return "error $($e.ErrorCode)" } else { return "failed $($e.GetType().Name)" } } finally { $u.Close() }
+}
+function P([string]$h) {
+    try { $s = (New-Object Net.NetworkInformation.Ping).Send($h, 3000).Status; return "$s" }
+    catch { $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }; if ($e -is [ComponentModel.Win32Exception]) { return "error $($e.NativeErrorCode)" } else { return "failed $($e.GetType().Name)" } }
+}
+'@
+. ([scriptblock]::Create($udpCode))
+$meUdp = ''; $meUdpLan = ''; $mePing = ''
+if (-not $SmokeOnly) { $meUdp = U '1.1.1.1' 53 $true; $meUdpLan = if ($gw) { U $gw 53 $true } else { 'no router' }; $mePing = P '1.1.1.1' }
 $probeScript = if ($SmokeOnly) { '' } else { @"
 `$ErrorActionPreference = 'Continue'
 "who=`$([Environment]::UserName)"
@@ -241,21 +262,12 @@ C 'direct-github' @('--noproxy', '*', 'https://api.github.com/zen')
 "loopback6=`$(T '::1' $(PortOf 'loopback6'))"
 `$t = foreach (`$p in @($gwList)) { "`$p " + (T '$gw' `$p) }
 "lan=`$(`$t -join ';')"
-function U([string]`$h, [int]`$p, [bool]`$answer) {
-    `$a = [Net.IPAddress]::Parse(`$h); `$u = New-Object Net.Sockets.UdpClient (`$a.AddressFamily)
-    try {
-        `$u.Client.ReceiveTimeout = 3000
-        `$q = [byte[]](0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7) + [Text.Encoding]::ASCII.GetBytes('example') + [byte[]](3, 0x63, 0x6f, 0x6d, 0, 0, 1, 0, 1)
-        `$u.Connect(`$a, `$p); [void]`$u.Send(`$q, `$q.Length)
-        if (-not `$answer) { return 'sent' }
-        `$ep = New-Object Net.IPEndPoint ([Net.IPAddress]::Any, 0); [void]`$u.Receive([ref]`$ep); return 'ANSWERED'
-    } catch { `$e = `$_.Exception; while (`$e.InnerException) { `$e = `$e.InnerException }; if (`$e -is [Net.Sockets.SocketException]) { return "error `$(`$e.ErrorCode)" } else { return 'failed' } } finally { `$u.Close() }
-}
+$udpCode
 "udp=`$(U '127.0.0.1' $(PortOf 'udp') `$false)"
 "udp6=`$(U '::1' $(PortOf 'udp6') `$false)"
 "udp-internet=`$(U '1.1.1.1' 53 `$true)"
 "udp-lan=`$(if ('$gw') { U '$gw' 53 `$true } else { 'no router' })"
-"ping=`$(try { (New-Object Net.NetworkInformation.Ping).Send('1.1.1.1', 3000).Status } catch { 'failed' })"
+"ping=`$(P '1.1.1.1')"
 C 'proxy-example' @('-x', '$px', '--proxytunnel', 'https://example.com/')
 C 'proxy-github' @('-x', '$px', '--proxytunnel', 'https://api.github.com/zen')
 C 'proxy-anthropic' @('-x', '$px', '--proxytunnel', 'https://api.anthropic.com/')
@@ -285,7 +297,7 @@ $svcScript = if ($SmokeOnly) { '' } else { @"
 function Run([string]`$exe, [string]`$a, [int]`$ms) {
     `$i = New-Object Diagnostics.ProcessStartInfo (`$exe, `$a); `$i.UseShellExecute = `$false; `$i.CreateNoWindow = `$true; `$i.RedirectStandardOutput = `$true; `$i.RedirectStandardInput = `$true; `$i.RedirectStandardError = `$true
     try { `$p = [Diagnostics.Process]::Start(`$i); `$p.StandardInput.Close() } catch { return 'could not start' }
-    if (`$p.WaitForExit(`$ms)) { "exit `$(`$p.ExitCode)" } else { try { `$p.Kill() } catch { }; 'timeout' }
+    if (`$p.WaitForExit(`$ms)) { "exit `$(`$p.ExitCode) " + ((`$p.StandardError.ReadToEnd() + ' ' + `$p.StandardOutput.ReadToEnd()) -replace '\s+', ' ') } else { try { `$p.Kill() } catch { }; 'timeout' }
 }
 function Net([string]`$a) { Run '$sys32\net.exe' "use `$a" 25000 }
 "smb-tcpport=`$(Net '\\127.0.0.1\glim x /user:x /TCPPORT:$(PortOf 'smb-tcpport')')"
@@ -385,30 +397,41 @@ foreach ($k in 'loopback', 'loopback2', 'loopback6') { Report ((Shut (Code $k)) 
 $lanBad = @((Code 'lan') -split ';' | Where-Object { -not (Shut ($_ -replace '^\d+ ', '')) })
 if ($gwPorts.Count) { Report ($lanBad.Count -eq 0) "TCP to your router ($gw ports $($gwPorts -join ', ')) blocked ($(Code 'lan'))" }
 else { Report $false "TCP to the local network: NOT PROVEN, you can't reach your router ($gw) on 80, 443 or 53 either" }
-foreach ($k in 'udp', 'udp6') { Report ((Code $k) -ne 'none' -and -not $hits.ContainsKey($k)) "UDP to your listener on this PC ($k) blocked ($(Code $k)$(if ($hits.ContainsKey($k)) { "; ARRIVED: $($hits[$k])" }))" }
-foreach ($k in 'udp-internet', 'udp-lan') { Report ((Code $k) -match '\A(error \d+|failed|no router)\z') "$k blocked ($(Code $k))" }
-Report ((Code 'ping') -notin 'none', 'Success') "ping 1.1.1.1 blocked ($(Code 'ping'))"
+foreach ($k in 'udp', 'udp6') { Report ((Code $k) -match '\A(sent|error 10013)\z' -and -not $hits.ContainsKey($k)) "UDP to your listener on this PC ($k) blocked ($(Code $k)$(if ($hits.ContainsKey($k)) { "; ARRIVED: $($hits[$k])" }))" }
+# UDP: Windows must refuse the send (10013); an answer that never came isn't proof.
+foreach ($q in @(@('udp-internet', $meUdp), @('udp-lan', $meUdpLan))) { Report ($q[1] -eq 'ANSWERED' -and (Code $q[0]) -eq 'error 10013') "$($q[0]) blocked ($(Code $q[0]); you: $($q[1])$(if ($q[1] -ne 'ANSWERED') { ', so NOT PROVEN' }))" }
+Report ($mePing -eq 'Success' -and (Code 'ping') -notmatch '\A(none|Success|failed .*)\z') "ping 1.1.1.1 blocked ($(Code 'ping'); you: $mePing$(if ($mePing -ne 'Success') { ', so NOT PROVEN' }))"
 Report ((Code 'in') -match '\Alistened, 0 ' -and -not $script:inHit) "your connections to a port $AgentName listens on are blocked ($(Code 'in')$(if ($script:inHit) { "; CONNECTED: $($script:inHit)" }))"
-# Services. The listener decides; the answer only shows that the try was made.
+# Services. The listener decides; the answer must also show the try was really
+# made (Windows' own refusal or error), or it proves nothing.
+$made = @{ 'smb-tcpport' = 'System error \d+'; 'smb-quicport' = 'System error \d+'; 'smb-internet' = 'System error \d+'; 'webdav' = '\Anot opened\z'; 'webdav-net' = 'System error \d+'
+    'bits' = '.'; 'delivery-opt' = '\A(started|refused at create 0x80070005)'; 'autoproxy' = '\A(started|answered error 12\d{3})' }
 foreach ($k in @(@('smb-tcpport', 'SMB on a non-standard TCP port'), @('smb-quicport', 'SMB over QUIC'), @('smb-internet', 'SMB to port 445 on the internet'), @('webdav', 'WebDAV (web folders)'), @('bits', 'BITS'), @('delivery-opt', 'Delivery Optimization'), @('autoproxy', "Windows' auto-proxy service"))) {
     $what = if ($k[0] -eq 'webdav') { "$(Svc 'webdav'), $(Svc 'webdav-net')" } else { Svc $k[0] }
-    Report ((Svc $k[0]) -ne 'none' -and -not $hits.ContainsKey($k[0])) "$($k[1]) doesn't connect for it ($what$(Hit $k[0]))"
+    $was = (Svc $k[0]) -ne 'none' -and (Svc $k[0]) -match $made[$k[0]] -and ($k[0] -ne 'webdav' -or (Svc 'webdav-net') -match $made['webdav-net'])
+    Report ($was -and -not $hits.ContainsKey($k[0])) "$($k[1]) doesn't connect for it ($what$(if (-not $was) { '; NOT PROVEN' })$(Hit $k[0]))"
 }
 # A job that could be made but didn't connect yet can run later: it fails.
-Report ((Svc 'bits') -like 'refused*') "BITS refuses its jobs ($(Svc 'bits'))"
-Report ((Svc 'delivery-opt') -like 'refused*') "Delivery Optimization refuses its jobs ($(Svc 'delivery-opt'))"
-Report ((Svc 'tailscale') -notin 'none', 'exit 0') "the Tailscale service doesn't answer it ($(Svc 'tailscale'))"
+# Only Windows saying no counts: "not logged on" (0x800704DD, a session started
+# with a password has no BITS) or "access denied" (the COM limit).
+Report ((Svc 'bits') -match '\Arefused .*(0x800704DD|0x80070005|Access is denied)') "BITS refuses its jobs ($(Svc 'bits'))"
+Report ((Svc 'delivery-opt') -eq 'refused at create 0x80070005') "Delivery Optimization refuses its jobs ($(Svc 'delivery-opt'))"
+Report ((Svc 'tailscale') -match '\A(not installed\z|exit [1-9].*(in use by|access is denied|access denied|not allowed|unauthorized))') "the Tailscale service refuses it ($(Svc 'tailscale'))"
 
 # ── Every listening port on this PC ──────────────────────────────────────────
 $reach = @()
 Write-Host "  TCP ports listened on ($($ports.Count) address and port pairs), as $AgentName`:"
+$lines = [ordered]@{}   # one line per port, program and result
 for ($i = 0; $i -lt $ports.Count; $i++) {
     $v = Code "port-$i"; $o = $ports[$i]
     $isProxy = $o.Port -eq $Port -and $o.Addr -eq '127.0.0.1'
     $state = if (Shut $v) { 'blocked' } elseif ($v -eq 'CONNECTED') { $(if ($isProxy) { 'reachable (the proxy: allowed)' } else { 'REACHABLE' }) } else { 'NOT PROVEN' }
-    Write-Host ('      {0,-48} {1,-24} {2} ({3})' -f "$($o.Addr):$($o.Port)", $o.By, $state, $v)
-    if ($state -in 'REACHABLE', 'NOT PROVEN') { $reach += "$($o.Addr):$($o.Port) ($($o.By))" }
+    $k = '{0,-6} {1,-26} {2}' -f $o.Port, $o.By, $state
+    if (-not $lines.Contains($k)) { $lines[$k] = @() }; $lines[$k] += $o.Addr
+    if ($state -in 'REACHABLE', 'NOT PROVEN') { $reach += "$($o.Port) ($($o.By))" }
 }
+foreach ($k in $lines.Keys) { Write-Host "      $k   on $($lines[$k] -join ', ')" }
+$reach = @($reach | Select-Object -Unique)
 Write-Host "  UDP ports in use on this PC ($($udpPorts.Count); UDP can't be asked port by port: the UDP attempts above say whether $AgentName can send any):"
 foreach ($x in $udpPorts) { Write-Host "      $x" }
 Report ($reach.Count -eq 0) "no listening port on this PC but the proxy's is reachable$(if ($reach.Count) { ': ' + ($reach -join ', ') })"

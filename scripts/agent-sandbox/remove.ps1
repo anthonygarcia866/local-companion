@@ -23,6 +23,22 @@ function Act([string]$what, [scriptblock]$do) {
     if ($DryRun) { Write-Host ("would: " + $what) -ForegroundColor Yellow } else { Write-Host ("doing: " + $what); & $do }
 }
 
+# WebClient and the two SMB policies, back to what setup.ps1 step 9 found
+# (kept in HKCU; only what setup changed is touched).
+function Restore-GlimPcWide {
+    $wc = Get-GlimRegValue $RegKey 'BeforeWebClientStart'
+    if ($null -ne $wc -and (Get-GlimWebClientStart) -eq 4) {
+        $type = switch ($wc) { 2 { 'Automatic' } 3 { 'Manual' } default { $null } }
+        if ($type) { Act "WebClient service back to $type (it starts by itself when a web folder is opened)" { Set-Service -Name WebClient -StartupType $type } }
+    }
+    foreach ($n in $GlimSmbOff) {
+        $was = Get-GlimRegValue $RegKey "Before$n"
+        if ($null -eq $was) { continue }
+        if ($was -eq 'absent') { if ($null -ne (Get-GlimRegValue $GlimSmbPolicy $n)) { Act "remove the SMB policy $n" { Remove-ItemProperty -LiteralPath $GlimSmbPolicy -Name $n } } }
+        else { Act "SMB policy $n back to $was" { Set-ItemProperty -LiteralPath $GlimSmbPolicy -Name $n -Value ([int]$was) -Type DWord } }
+    }
+}
+
 $u = Get-LocalUser -Name $AgentName -ErrorAction SilentlyContinue
 if ($u) { $Sid = $u.SID.Value }
 elseif (-not $Sid) {
@@ -117,8 +133,8 @@ if ($Sid) {
         }
     }
     if ($GlimUnlistable.Count) { Write-Warning "  $($GlimUnlistable.Count) folder(s) couldn't be listed, so any deny inside them stays (harmless once the account is gone)" }
-    if (@(Get-NetFirewallRule -Group 'Glim agent sandbox' -ErrorAction SilentlyContinue).Count) {
-        Act "remove the 'Glim agent sandbox' firewall rules" { Remove-NetFirewallRule -Group 'Glim agent sandbox' }
+    foreach ($c in $GlimComLimits) {
+        if (Test-GlimComDenied $c[0] $Sid $c[1]) { Act "remove its deny from the COM limit $($c[0])" { Set-GlimComLimit $c[0] $Sid $c[1] $false } }
     }
     Act 'remove its logon-right denials' {
         $tmp = Join-Path $env:TEMP ('glim-secedit-' + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory $tmp | Out-Null
@@ -141,6 +157,11 @@ if ($Sid) {
         } finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
     }
 }
+# The network rules and PC-wide settings don't depend on its SID (review L8).
+if (@(Get-NetFirewallRule -Group 'Glim agent sandbox' -ErrorAction SilentlyContinue).Count) {
+    Act "remove the 'Glim agent sandbox' firewall rules" { Remove-NetFirewallRule -Group 'Glim agent sandbox' }
+}
+Restore-GlimPcWide
 Act 'remove the sign-in hiding value' { Remove-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList' -Name $AgentName -ErrorAction SilentlyContinue }
 if (Test-GlimCredential 'Glim/AgentUserPassword') { Act 'remove Glim/AgentUserPassword from your Credential Manager' { Remove-GlimCredential 'Glim/AgentUserPassword' } }
 if (Test-Path $RegKey) { Act "remove $RegKey" { Remove-Item -Path $RegKey -Recurse -Force } }

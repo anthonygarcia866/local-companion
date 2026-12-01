@@ -17,8 +17,8 @@
 #     a recreated folder turns up) is denied to it, and it can't write the
 #     target or anything directly inside a locked tree; no PATH entry leads
 #     into a folder glim-agent may write;
-#   - the four "Glim agent sandbox" firewall rules exist, are enabled, block
-#     and name it (plan §2; setup.ps1 step 8).
+#   - the "Glim agent sandbox" firewall rules are as setup.ps1 makes them and
+#     Windows applies them, and the PC-wide settings of step 9 hold (plan §2).
 # Deep trees are walked in full only by setup.ps1 and check.ps1.
 #
 # -Repair: a target found writable again gets its deny back, but only where
@@ -113,6 +113,12 @@ try {
     }
     foreach ($x in @(Get-GlimPathInSandbox $sid)) { Fail "PATH entry where $AgentName may write: $x (take it off PATH)" }
     foreach ($x in $GlimPathUnresolved) { Fail "PATH entry that can't be followed to a real folder: $x" }
+    # A place the fresh look couldn't look in (review L1): unless setup saw it
+    # elevated as a system folder, something in it could be writable.
+    foreach ($x in $GlimUnlistable) {
+        $bare = $x -replace ' \((permissions unreadable|not checked in full)\)$', ''
+        if ($sysOwned.Contains($bare)) { if (-not $unverified.Contains($bare)) { $unverified.Add($bare) } } else { Fail "couldn't look in $x (run setup.ps1 elevated)" }
+    }
     foreach ($l in $GlimLinkFindings) { Fail "a link all users could change: $l (fix by hand; tell Claude)" }
 
     $checker = New-Object GlimAuthz+Checker $sid
@@ -134,7 +140,8 @@ try {
             switch ($rc) { 0 { return '' } -3 { return 'a null DACL' } 5 { return 'you may not change its permissions without elevation' } default { return "error $rc" } }
         }
         foreach ($t in $targets.Values) {
-            if (-not (Test-Path -LiteralPath $t.Path)) { continue }   # gone: nothing to write in (a recreated one is found by discovery)
+            # Asked of Windows, not Test-Path, which says no to what it may not see.
+            if ([GlimFs]::Exists($t.Path) -eq 0) { continue }   # gone: nothing to write in (a recreated one is found by discovery)
             $tree = $t.Scope -eq 'tree'
             $need = if ($t.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
             $why = Test-Item $t.Path $t
@@ -177,17 +184,8 @@ try {
         }
     } finally { $checker.Dispose() }
 
-    # ── The firewall (setup.ps1 step 8) ─────────────────────────────────────
-    $rules = @(Get-NetFirewallRule -Group 'Glim agent sandbox' -ErrorAction SilentlyContinue)
-    $fwWant = @(Get-GlimFirewallRules)
-    if ($rules.Count -ne $fwWant.Count) { Fail "$($rules.Count) of the $($fwWant.Count) 'Glim agent sandbox' firewall rules (run setup.ps1)" }
-    foreach ($w in $fwWant) {
-        $h = @($rules | Where-Object { $_.Name -eq $w.Name })
-        if ($h.Count -ne 1) { Fail "firewall rule '$($w.Display)' is missing (run setup.ps1)"; continue }
-        $diff = Get-GlimFirewallDiff $h[0] $w $sid
-        if ($diff) { Fail "firewall rule '$($w.Display)' changed: $diff (run setup.ps1)" }
-    }
-    foreach ($p in @(Get-NetFirewallProfile | Where-Object { -not $_.Enabled })) { Fail "Windows Firewall is off for the $($p.Name) profile" }
+    # ── The network limit (setup.ps1 steps 8 and 9) ─────────────────────────
+    foreach ($x in @(Get-GlimNetworkProblems $sid)) { Fail "$x (run setup.ps1)" }
 } catch {
     Fail "the check itself failed: $($_.Exception.Message)"
 }

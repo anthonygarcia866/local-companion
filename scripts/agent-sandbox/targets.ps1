@@ -255,6 +255,47 @@ function Get-GlimFirewallRules([int]$ProxyPort = 47643) {
                   '::2-fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff', 'fe00::-fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff', 'fec0::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'); Port = @('139', '445') }
     @{ Name = 'GlimPc-Smb-Ports'; Display = 'Glim PC-wide: block SMB on any port but 445'; Dir = 'Outbound'; Proto = 'TCP'; All = $true; Program = 'System'
        Remote = $null; Port = @('1-444', '446-65535') }
+    # Only if you chose it (setup.ps1 -BlockAutoProxy): the service that fetches
+    # automatic proxy scripts (PAC, WPAD) for whoever asks gets no network.
+    if (Get-GlimChoice 'BlockAutoProxy') {
+        @{ Name = 'GlimPc-AutoProxy'; Display = 'Glim PC-wide: block automatic proxy scripts'; Dir = 'Outbound'; Proto = 'Any'; All = $true
+           Program = (Join-Path $env:SystemRoot 'System32\svchost.exe'); Service = 'WinHttpAutoProxySvc'; Remote = $null; Port = $null }
+    }
+}
+# What you chose when running setup.ps1 (kept in YOUR registry): the two
+# PC-wide steps that are off unless you ask for them.
+function Get-GlimChoice([string]$Name) { (Get-GlimRegValue 'HKCU:\Software\Glim\AgentSandbox' $Name) -eq 1 }
+# Chosen with setup.ps1 -DenyAgentCom: Windows' own limits on COM, which apply
+# to every COM server whatever its own settings, name glim-agent as denied. COM
+# is how a program asks BITS, Delivery Optimization and other Windows services
+# to do something; only glim-agent is named, so Windows Update (SYSTEM) and you
+# are untouched. 0x1F = every way to start or activate; 7 = every call.
+$GlimComKey = 'HKLM:\SOFTWARE\Microsoft\Ole'
+$GlimComLimits = @(@('MachineLaunchRestriction', 0x1F), @('MachineAccessRestriction', 0x7))
+# The limit with (or without) a deny for $Sid first, everything else as it was.
+function Get-GlimComLimit([byte[]]$Sd, [string]$Sid, [int]$Mask, [bool]$Deny) {
+    $r = New-Object Security.AccessControl.RawSecurityDescriptor ($Sd, 0)
+    if (-not $r.DiscretionaryAcl) { throw 'a COM limit without a list of permissions' }
+    for ($i = $r.DiscretionaryAcl.Count - 1; $i -ge 0; $i--) { if ($r.DiscretionaryAcl[$i].SecurityIdentifier.Value -eq $Sid) { $r.DiscretionaryAcl.RemoveAce($i) } }
+    if ($Deny) { $r.DiscretionaryAcl.InsertAce(0, (New-Object Security.AccessControl.CommonAce ('None', 'AccessDenied', $Mask, (New-Object Security.Principal.SecurityIdentifier $Sid), $false, $null))) }
+    $b = New-Object byte[] $r.BinaryLength; $r.GetBinaryForm($b, 0)
+    , $b
+}
+# Writes one limit and reads it back; anything but exactly that is put back as it was.
+function Set-GlimComLimit([string]$Name, [string]$Sid, [int]$Mask, [bool]$Deny) {
+    $old = Get-GlimRegValue $GlimComKey $Name
+    if ($null -eq $old) { if ($Deny) { throw "$GlimComKey has no $Name (tell Claude)" } else { return } }
+    $new = Get-GlimComLimit $old $Sid $Mask $Deny
+    if ([Convert]::ToBase64String($new) -eq [Convert]::ToBase64String($old)) { return }
+    Set-ItemProperty -LiteralPath $GlimComKey -Name $Name -Value $new -Type Binary
+    $back = Get-GlimRegValue $GlimComKey $Name
+    if ([Convert]::ToBase64String($back) -ne [Convert]::ToBase64String($new)) { Set-ItemProperty -LiteralPath $GlimComKey -Name $Name -Value $old -Type Binary; throw "$Name didn't read back as written; put back as it was" }
+}
+function Test-GlimComDenied([string]$Name, [string]$Sid, [int]$Mask) {
+    $v = Get-GlimRegValue $GlimComKey $Name
+    if ($null -eq $v) { return $false }
+    $a = (New-Object Security.AccessControl.RawSecurityDescriptor ($v, 0)).DiscretionaryAcl
+    $a -and $a.Count -and "$($a[0].AceQualifier)" -eq 'AccessDenied' -and $a[0].SecurityIdentifier.Value -eq $Sid -and ($a[0].AccessMask -band $Mask) -eq $Mask -and -not $a[0].IsCallback
 }
 # The PC-wide settings (owner 2026-12-01), each with what Windows had before
 # (remove.ps1 puts that back): WebDAV's service off, SMB's other ports and QUIC
@@ -296,6 +337,7 @@ function Get-GlimNetworkProblems([string]$Sid, [int]$ProxyPort = 47643) {
         if ($sv -and "$($sv.Status)" -ne 'Stopped') { "the WebClient service (WebDAV) is $($sv.Status)" }
     }
     foreach ($n in $GlimSmbOff) { $v = Get-GlimRegValue $GlimSmbPolicy $n; if ($null -eq $v -or $v -ne 0) { "SMB policy $n isn't 0" } }
+    if (Get-GlimChoice 'DenyAgentCom') { foreach ($c in $GlimComLimits) { if (-not (Test-GlimComDenied $c[0] $Sid $c[1])) { "the COM limit $($c[0]) doesn't deny glim-agent" } } }
 }
 # Addresses as first-last pairs, sorted: Windows may show a range as a subnet.
 function Get-GlimAddressSet($List) {
@@ -324,6 +366,7 @@ function Get-GlimFirewallDiff($Have, $Want, [string]$Sid) {
     $il = $Have | Get-NetFirewallInterfaceFilter
     $all = $Want.ContainsKey('All')
     $prog = if ($Want.ContainsKey('Program')) { $Want.Program } else { 'Any' }
+    $serv = if ($Want.ContainsKey('Service')) { $Want.Service } else { 'Any' }
     $bad = @()
     if ("$($Have.Enabled)" -ne 'True') { $bad += 'off' }
     if ("$($Have.Action)" -ne 'Block') { $bad += "action $($Have.Action)" }
@@ -342,7 +385,7 @@ function Get-GlimFirewallDiff($Have, $Want, [string]$Sid) {
     if ("$($af.LocalAddress)" -ne 'Any' -or "$($pf.LocalPort)" -ne 'Any') { $bad += 'a local address or port' }
     if ("$($sf.RemoteUser)" -ne 'Any' -or "$($sf.RemoteMachine)" -ne 'Any' -or "$($sf.Authentication)" -ne 'NotRequired') { $bad += 'a remote user or sign-in' }
     if ("$($il.InterfaceAlias)" -ne 'Any') { $bad += "interface $($il.InterfaceAlias)" }
-    if ("$($ap.Program)" -ne $prog -or ("$($ap.Package)" -and "$($ap.Package)" -ne 'Any') -or "$($sv.Service)" -ne 'Any' -or "$($it.InterfaceType)" -ne 'Any') { $bad += 'a program, service or interface' }
+    if ([Environment]::ExpandEnvironmentVariables("$($ap.Program)") -ne $prog -or ("$($ap.Package)" -and "$($ap.Package)" -ne 'Any') -or "$($sv.Service)" -ne $serv -or "$($it.InterfaceType)" -ne 'Any') { $bad += 'a program, service or interface' }
     $bad -join ', '
 }
 
