@@ -20,7 +20,22 @@
 #      top-level folder on a fixed/removable drive and every PATH folder
 #      outside your profile that all users can write, and each drive root
 #      (that folder only). The dry run prints the exact list. Your access
-#      and other users' don't change.
+#      and other users' don't change. The verified list is saved in your
+#      HKCU for quick-check.ps1 (Glim re-checks it before each sandbox use).
+#   7. Checks glim-agent holds no powerful user right.
+#   8. Windows Firewall rules. For glim-agent's SID: it may connect only to
+#      the allowlisting proxy (proxy.ps1) on 127.0.0.1, nothing may connect
+#      in to it (plan §2). For the whole PC (owner 2026-12-01): SMB (shared
+#      folders) only on port 445 and only to private addresses.
+#   9. PC-wide settings for services that connect on anyone's behalf (owner
+#      2026-12-01): the WebClient service (WebDAV) off, SMB's other ports and
+#      QUIC off. What was there before is kept in HKCU for remove.ps1.
+#      Only if you ask (kept for later runs; off otherwise):
+#      -DenyAgentCom    Windows' COM limits deny glim-agent (only it), so it
+#                       can't ask BITS or Delivery Optimization to download.
+#      -BlockAutoProxy  the service that fetches automatic proxy scripts gets
+#                       no network, for the whole PC.
+#      net-check.ps1 proves 8 and 9 by trying.
 #
 # Safe to run again: an existing glim-agent keeps its password (use
 # -RotatePassword to make a new one), and each step checks before it acts.
@@ -30,6 +45,9 @@
 param(
     [switch]$DryRun,
     [switch]$RotatePassword,
+    [int]$ProxyPort = 47643,
+    [switch]$DenyAgentCom,
+    [switch]$BlockAutoProxy,
     [switch]$EnableAgent   # enable glim-agent at the end even if it was disabled before this run
 )
 
@@ -341,6 +359,11 @@ else {
 # ── 6. Lock what everyone can write (owner 2026-11-22) ──────────────────────
 Step "6. Deny $AgentName write + delete $GlimDenyRights on these folders (nobody else's access changes)"
 $targets = @(Get-GlimLockTargets -OwnerProfile $OwnerProfile -AgentSid $agentSid)
+$inBox = @(Get-GlimPathInSandbox $agentSid)
+if ($inBox.Count) {
+    $inBox | ForEach-Object { Write-Host "  PATH entry where $AgentName may write: $_" -ForegroundColor Red }
+    if (-not $DryRun) { throw "$($inBox.Count) PATH entry(s) lead into a folder $AgentName may write (it could plant programs you would run). Take them off PATH, then run setup.ps1 again." }
+}
 foreach ($x in $GlimPathUnresolved) { Write-Warning "  PATH entry that doesn't resolve to a real folder (NOT verified): $x" }
 if ($GlimUnlistable.Count) {
     Write-Warning ("  $($GlimUnlistable.Count) item(s) couldn't be listed or read while finding what to lock, so anything below or in them isn't on the list (check.ps1 stays INCOMPLETE until they're readable; run elevated). E.g. " + (($GlimUnlistable | Select-Object -First 5) -join '; '))
@@ -367,7 +390,6 @@ function Lock-Item([string]$p, [uint32]$need, [bool]$inherit) {
 }
 function Get-LockWhy([int]$rc) {
     switch ($rc) {
-        -2 { 'a file with more than one hard link: its other names may be anywhere, so it is never changed' }
         -3 { 'a null DACL (everyone allowed): never changed' }
         default { "Windows error $rc" }
     }
@@ -407,6 +429,7 @@ elseif ($agentSid) {
     # created in it later (a service's new file would otherwise be writable).
     Write-Host '  checking: every folder in the locked trees passes the deny on...'
     $nd = 0
+    $lockWhy = @{}   # why a lock was refused; only the last pass below decides (review L7)
     $defSkipped = 0
     $def = Get-GlimDefenderProof -Sid $agentSid
     # Repeated while a folder found was gone when its turn came (it may have
@@ -419,18 +442,19 @@ elseif ($agentSid) {
         $r = [GlimFs]::Walk($t.Path, 'nodeny', [string[]]@($agentSid), [uint32]$need, $null)
         # Folders that kept changing: not done, so another pass (review L-3).
         # (Ones that can't be read at all: the access walk below reports them.)
-        $gone += @($r.Unlistable | Where-Object { $_ -match 'kept changing|while it was checked|can''t tell where' })
+        $gone += @($r.Unfinished)
         foreach ($h in $r.Hits) {
             # Microsoft Defender's folder: Tamper Protection refuses any change,
             # so it is proven safe instead (below, again after the last walk).
             if ($def.Ok -and (Test-GlimUnder $h $GlimDefender)) { $defSkipped++; continue }
             $rc = Lock-Item $h ([uint32]$need) $true
-            if ($rc -eq 0) { $nd++ } elseif ($rc -eq -9) { $gone += $h } else { Add-LockFailed "$h ($(Get-LockWhy $rc))" }
+            if ($rc -eq 0) { $nd++ } elseif ($rc -eq -9) { $gone += $h } else { $lockWhy[$h] = Get-LockWhy $rc }
         }
     }
     if (-not $gone.Count) { break }
     }
-    if ($gone.Count) { Add-LockFailed "$($gone.Count) folder(s) kept disappearing or changing while they were locked, e.g. $($gone[0])" }
+    # Not a verdict (review L7): the pass at the end locks and checks them again.
+    if ($gone.Count) { Write-Host "  $($gone.Count) folder(s) kept changing while they were locked (e.g. $($gone[0])); checked again at the end" }
     if ($nd) { Write-Host "  gave $nd folder(s) inside an inheritable deny" }
     Write-Host '  checking: walking every locked tree (about a minute)...'
     $v = Get-GlimStillWritable -Sid $agentSid -Targets $targets
@@ -460,33 +484,83 @@ elseif ($agentSid) {
         elseif ($defSkipped) { Add-LockFailed "$GlimDefender (Tamper Protection went off during this run: run setup.ps1 again)" }
         if ($def.Unreadable.Count) { Write-Warning "  $($def.Unreadable.Count) item(s) in $GlimDefender couldn't be read, so they are NOT proven (check.ps1 stays INCOMPLETE), e.g. $(($def.Unreadable | Select-Object -First 3) -join '; ')" }
     }
-    # Last: a target deleted and made again during the run has no deny of its
-    # own, and a folder that appeared in a tree after the lock pass may pass
-    # none on (review L-1).
-    foreach ($t in $targets) {
-        $need = if ($t.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
-        if ($t.Scope -eq 'tree') {
-            $fw = [GlimFs]::Walk($t.Path, 'nodeny', [string[]]@($agentSid), [uint32]$need, $null)
-            foreach ($u in @($fw.Unlistable | Where-Object { $_ -match 'kept changing|while it was checked|can''t tell where' })) { Add-LockFailed "$u (last lock check not finished)" }
-            foreach ($h in $fw.Hits) {
-                if (Test-GlimUnder $h $GlimDefender) { if ($def.Ok) { continue } }
-                if ([GlimFs]::Exists($h) -ne 0 -and -not ($lockFailed | Where-Object { $_.StartsWith("$h (") })) { Add-LockFailed "$h (no deny that its new items would get, at the end of the run)" }
+    # Last: a target deleted and made again during the run (a file saved by
+    # replacing it) has no deny of its own, and a folder that appeared in a tree
+    # after the lock pass may pass none on (review L-1). Services do this all the
+    # time, so it is locked and checked again, up to 3 times; what is still
+    # without one then is a failure (review 3 M-1, I-5).
+    $late = 0
+    for ($np = 0; $np -le 3; $np++) {
+        $open = New-Object System.Collections.Generic.List[object]   # what has no deny: Path, Need, Tree
+        $unfin = New-Object System.Collections.Generic.List[string]
+        foreach ($t in $targets) {
+            $need = if ($t.Deny -eq 'all') { 0x1F01FF } else { 0xD0156 }
+            $isTree = $t.Scope -eq 'tree'
+            if ([GlimFs]::Exists($t.Path) -ne 0 -and -not [GlimFs]::HasDeny($t.Path, $agentSid, [uint32]$need, $isTree)) { $open.Add([pscustomobject]@{ Path = $t.Path; Need = $need; Tree = $isTree }) }
+            if ($isTree) {
+                $fw = [GlimFs]::Walk($t.Path, 'nodeny', [string[]]@($agentSid), [uint32]$need, $null)
+                foreach ($u in $fw.Unfinished) { $unfin.Add($u) }
+                foreach ($h in $fw.Hits) {
+                    if ($def.Ok -and (Test-GlimUnder $h $GlimDefender)) { continue }
+                    if ([GlimFs]::Exists($h) -ne 0) { $open.Add([pscustomobject]@{ Path = $h; Need = $need; Tree = $true }) }
+                }
             }
         }
-        if ($lockFailed | Where-Object { $_.StartsWith("$($t.Path) (") }) { continue }   # listed already
-        if ([GlimFs]::Exists($t.Path) -ne 0 -and -not [GlimFs]::HasDeny($t.Path, $agentSid, [uint32]$need, $t.Scope -eq 'tree')) { Add-LockFailed "$($t.Path) (no deny on it at the end of the run)" }
+        if (-not $open.Count -and -not $unfin.Count) { break }
+        if ($np -eq 3) {
+            foreach ($o in $open) { if (-not ($lockFailed | Where-Object { $_.StartsWith("$($o.Path) (") })) { Add-LockFailed "$($o.Path) (no deny on it, or none its new items would get, at the end of the run$(if ($lockWhy.ContainsKey($o.Path)) { ": $($lockWhy[$o.Path])" }))" } }
+            foreach ($u in $unfin) { Add-LockFailed "$u (last lock check not finished)" }
+            break
+        }
+        foreach ($o in $open) {
+            $rc = Lock-Item $o.Path ([uint32]$o.Need) $o.Tree
+            if ($rc -eq 0) { $late++ } elseif ($rc -ne -9) { $lockWhy[$o.Path] = Get-LockWhy $rc }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($late) {
+        Write-Host "  locked $late item(s) that appeared during the run; verifying once more..."
+        $v = Get-GlimStillWritable -Sid $agentSid -Targets $targets
     }
     if ($lockFailed.Count) { $lockFailed | ForEach-Object { Write-Host "  NOT LOCKED: $_" -ForegroundColor Red } }
     if ($v.Unreadable.Count) { Write-Warning ("  $($v.Unreadable.Count) item(s) couldn't be read or listed (NOT verified), e.g. " + (($v.Unreadable | Select-Object -First 5) -join '; ')) }
     if ($v.Writable.Count) {
         $v.Writable | Select-Object -First 50 | ForEach-Object { Write-Host "  STILL WRITABLE: $_" -ForegroundColor Red }
-        throw "$($v.Writable.Count) item(s) are still writable by $AgentName after locking. No sandbox session until they're fixed (tell Claude the list; setup is safe to run again). An item $AgentName OWNS can't be locked by a deny (its owner may always change its permissions): those need their owner changed by hand."
+        throw "$($v.Writable.Count) item(s) are still writable by $AgentName after locking. No sandbox session until they're fixed (tell Claude the list; setup is safe to run again)."
     }
     if ($v.Unreadable.Count) { Write-Host "  checked: nothing readable in the locked folders is writable by it, but $($v.Unreadable.Count) item(s) were NOT verified (see above; check.ps1 will end INCOMPLETE until they are)" -ForegroundColor Yellow }
     else { Write-Host '  verified: nothing in the locked folders is writable by it' }
 }
 if ($lockFailed.Count) {
     throw "$($lockFailed.Count) item(s) couldn't be locked (listed above). Setup isn't finished; tell Claude the list (setup is safe to run again)."
+}
+# The verified list, in YOUR registry (only you can write it), for
+# quick-check.ps1: it re-checks these (plus a fresh look at the cheap places)
+# before every sandbox session, at each lease and daily (owner 2026-11-26).
+if ($agentSid -and $targets.Count) {
+    Act 'save the lock list for quick-check.ps1 in HKCU:\Software\Glim\AgentSandbox' {
+        $k = 'HKCU:\Software\Glim\AgentSandbox'
+        if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
+        $lines = [string[]]@($targets | ForEach-Object { "$($_.Scope)|$($_.Deny)|$($_.Path)" })
+        New-ItemProperty -Path $k -Name Targets -Value $lines -PropertyType MultiString -Force | Out-Null
+        # The targets and the items directly inside the trees that THIS run
+        # verified elevated and that SYSTEM, TrustedInstaller or Administrators
+        # own: the only ones quick-check.ps1 (not elevated) may list as "not
+        # verified here" when Windows won't show it their permissions. Anything
+        # else it can't read fails (security review 2026-11-26: a folder
+        # glim-agent owned could otherwise deny you reading it and pass).
+        # glim-agent can't take ownership of these (its deny includes WO).
+        $sysOwners = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+        $sysOwned = New-Object System.Collections.Generic.List[string]
+        $cands = @($targets | ForEach-Object { $_.Path }) + @($targets | Where-Object { $_.Scope -eq 'tree' } | ForEach-Object { @(Get-ChildItem -LiteralPath $_.Path -Force -ErrorAction SilentlyContinue | ForEach-Object FullName) })
+        foreach ($c in $cands) {
+            $e = 0; $sd = [GlimFs]::ReadSd($c, [ref]$e)
+            if ($null -eq $sd) { continue }
+            $o = (New-Object Security.AccessControl.RawSecurityDescriptor ($sd, 0)).Owner
+            if ($o -and $sysOwners -contains $o.Value -and -not [GlimFs]::IsLink($c)) { $sysOwned.Add($c) }
+        }
+        New-ItemProperty -Path $k -Name SystemOwned -Value ([string[]]$sysOwned) -PropertyType MultiString -Force | Out-Null
+    }
 }
 
 # ── 7. No powerful user rights (read back, elevated) ─────────────────────────
@@ -498,9 +572,94 @@ if ($agentSid -and $isAdmin) {
     else { Write-Host '  none' }
 } else { Write-Host '  (checked after step 1 creates the user, in an elevated run)' }
 
+# ── 8. Network: the proxy only (plan §2) ────────────────────────────────────
+# Windows Firewall rules that match glim-agent's SID (-LocalUser), whatever
+# program it runs: it may connect to 127.0.0.1 on the proxy's port and
+# nowhere else, and nothing may connect in to it. The proxy (proxy.ps1, run
+# as you) checks the host name. net-check.ps1 proves all of it by trying.
+Step "8. Firewall: $AgentName may reach only the proxy on 127.0.0.1:$ProxyPort; SMB only on port 445 to private addresses (PC-wide)"
+if ($BlockAutoProxy) {
+    Act 'remember -BlockAutoProxy' {
+        if (-not (Test-Path 'HKCU:\Software\Glim\AgentSandbox')) { New-Item -Path 'HKCU:\Software\Glim\AgentSandbox' -Force | Out-Null }
+        New-ItemProperty -Path 'HKCU:\Software\Glim\AgentSandbox' -Name BlockAutoProxy -Value 1 -PropertyType DWord -Force | Out-Null
+    }
+}
+$fwGroup = 'Glim agent sandbox'
+if (-not $agentSid) { Write-Host '  (after step 1 creates the user)' }
+else {
+    $fwWant = @(Get-GlimFirewallRules $ProxyPort)
+    $lu = Get-GlimFirewallUser $agentSid
+    foreach ($w in $fwWant) {
+        $have = Get-NetFirewallRule -Name $w.Name -ErrorAction SilentlyContinue
+        if ($have -and (Get-GlimFirewallDiff $have $w $agentSid) -eq '') { Write-Host "  already set: $($w.Display)"; continue }
+        Act "firewall rule: $($w.Display)" {
+            if ($have) { Remove-NetFirewallRule -Name $w.Name }
+            $p = @{ Name = $w.Name; DisplayName = $w.Display; Group = $fwGroup; Direction = $w.Dir; Action = 'Block'; Protocol = $w.Proto; Profile = 'Any'; Enabled = 'True' }
+            if (-not $w.ContainsKey('All')) { $p.LocalUser = $lu }
+            if ($w.ContainsKey('Program')) { $p.Program = $w.Program }
+            if ($w.ContainsKey('Service')) { $p.Service = $w.Service }
+            if ($w.Remote) { $p.RemoteAddress = $w.Remote }
+            if ($w.Port) { $p.RemotePort = $w.Port }
+            New-NetFirewallRule @p | Out-Null
+        }
+    }
+    # Nothing else in the group (an older or planted rule would show up here).
+    $extra = @(Get-NetFirewallRule -Group $fwGroup -ErrorAction SilentlyContinue | Where-Object { $fwWant.Name -notcontains $_.Name })
+    foreach ($x in $extra) { Act "remove unexpected rule $($x.Name) from '$fwGroup'" { Remove-NetFirewallRule -Name $x.Name } }
+}
+
+# ── 9. PC-wide: services that connect for whoever asks (owner 2026-12-01) ───
+# What was there before goes to HKCU first, once, so remove.ps1 can undo it.
+# By hand: Set-Service WebClient -StartupType Manual; delete the two values in
+# $GlimSmbPolicy (docs/agent-sandbox-plan.md §2 "Undo").
+Step '9. PC-wide: WebDAV off, SMB on other ports and over QUIC off'
+$k9 = 'HKCU:\Software\Glim\AgentSandbox'
+function Keep-Before([string]$name, $value, [string]$type) {
+    if ($null -ne (Get-GlimRegValue $k9 $name)) { return }
+    if (-not (Test-Path $k9)) { New-Item -Path $k9 -Force | Out-Null }
+    New-ItemProperty -Path $k9 -Name $name -Value $value -PropertyType $type -Force | Out-Null
+}
+$wc = Get-GlimWebClientStart
+if ($null -eq $wc) { Write-Host '  no WebClient service on this PC' }
+else {
+    if ($wc -eq 4) { Write-Host '  already set: WebClient disabled' }
+    else { Act 'disable the WebClient service (WebDAV, web folders)' { Keep-Before 'BeforeWebClientStart' $wc 'DWord'; Set-Service -Name WebClient -StartupType Disabled } }
+    $sv = Get-Service -Name WebClient -ErrorAction SilentlyContinue
+    if ($sv -and "$($sv.Status)" -ne 'Stopped') {
+        Act 'stop the WebClient service' { try { Stop-Service -Name WebClient -Force -ErrorAction Stop } catch { Write-Warning "  it wouldn't stop ($($_.Exception.Message)): restart Windows before net-check.ps1" } }
+    }
+}
+foreach ($n in $GlimSmbOff) {
+    $v = Get-GlimRegValue $GlimSmbPolicy $n
+    if ($null -ne $v -and $v -eq 0) { Write-Host "  already set: SMB policy $n = 0"; continue }
+    Act "SMB policy $n = 0 (takes effect at the latest when Windows restarts)" {
+        Keep-Before "Before$n" $(if ($null -eq $v) { 'absent' } else { "$v" }) 'String'
+        if (-not (Test-Path $GlimSmbPolicy)) { New-Item -Path $GlimSmbPolicy -Force | Out-Null }
+        New-ItemProperty -Path $GlimSmbPolicy -Name $n -Value 0 -PropertyType DWord -Force | Out-Null
+    }
+}
+if ($DenyAgentCom -or (Get-GlimChoice 'DenyAgentCom')) {
+    if (-not $agentSid) { Write-Host '  (the COM limits: after step 1 creates the user)' }
+    else {
+        foreach ($c in $GlimComLimits) {
+            if (Test-GlimComDenied $c[0] $agentSid $c[1]) { Write-Host "  already set: COM limit $($c[0]) denies $AgentName"; continue }
+            Act "COM limit $($c[0]): deny $AgentName (nobody else's access changes)" { Set-GlimComLimit $c[0] $agentSid $c[1] $true }
+        }
+        Act 'remember -DenyAgentCom' {
+            if (-not (Test-Path $k9)) { New-Item -Path $k9 -Force | Out-Null }
+            New-ItemProperty -Path $k9 -Name DenyAgentCom -Value 1 -PropertyType DWord -Force | Out-Null
+        }
+    }
+} else { Write-Host '  COM limits: unchanged (not chosen; -DenyAgentCom)' }
+# Read back: anything not so stops here, with glim-agent still disabled.
+if (-not $DryRun -and $agentSid) {
+    $np9 = @(Get-GlimNetworkProblems $agentSid $ProxyPort | Where-Object { $_ -notmatch 'WebClient service \(WebDAV\) is ' })
+    if ($np9.Count) { $np9 | ForEach-Object { Write-Host "  NOT SET: $_" -ForegroundColor Red }; throw "$($np9.Count) part(s) of the network limit aren't in place (listed above). Tell Claude the list; setup is safe to run again." }
+}
+
 Write-Host ''
 # Everything passed: glim-agent may run again (step 1b stopped it).
 if (-not $DryRun -and $agentStopped -and $wasEnabled) { Act "enable $AgentName again" { Enable-LocalUser -Name $AgentName } }
 elseif (-not $DryRun -and $agentStopped) { Write-Host "  $AgentName stays disabled (it was disabled before this run; enable it with: setup.ps1 -EnableAgent)" }
 if ($DryRun) { Write-Host 'Dry run: nothing was changed.' -ForegroundColor Yellow }
-else { Write-Host 'Done. Next: scripts\agent-sandbox\check.ps1 (no UAC needed).' -ForegroundColor Green }
+else { Write-Host 'Done. Next: scripts\agent-sandbox\check.ps1, then scripts\agent-sandbox\net-check.ps1 (that one not elevated).' -ForegroundColor Green }

@@ -148,7 +148,7 @@ public static class GlimAuthz {
 
 }
 public static class GlimLsa {
-    [DllImport("secur32.dll")] static extern uint LsaEnumerateLogonSessions(out ulong count, out IntPtr luids);
+    [DllImport("secur32.dll")] static extern uint LsaEnumerateLogonSessions(out uint count, out IntPtr luids);
     [DllImport("secur32.dll")] static extern uint LsaGetLogonSessionData(IntPtr luid, out IntPtr data);
     [DllImport("secur32.dll")] static extern uint LsaFreeReturnBuffer(IntPtr buf);
     // SECURITY_LOGON_SESSION_DATA: Size, LogonId (8), then 3 UNICODE_STRINGs
@@ -159,14 +159,16 @@ public static class GlimLsa {
     // keeps its logon session alive, and LSA lists sessions without touching
     // any token). -1 if LSA couldn't be asked.
     public static int SessionsFor(string sid) {
-        ulong n; IntPtr list;
+        uint n; IntPtr list;
         if (LsaEnumerateLogonSessions(out n, out list) != 0) return -1;
         int found = 0;
         try {
-            for (ulong i = 0; i < n; i++) {
+            for (uint i = 0; i < n; i++) {
                 IntPtr luid = new IntPtr(list.ToInt64() + (long)i * 8);
                 IntPtr d;
-                if (LsaGetLogonSessionData(luid, out d) != 0 || d == IntPtr.Zero) continue;
+                uint st = LsaGetLogonSessionData(luid, out d);
+                if (st == 0xC000005F) continue;                 // STATUS_NO_SUCH_LOGON_SESSION: ended meanwhile
+                if (st != 0 || d == IntPtr.Zero) return -1;     // one that can't be read may be its (review 5 L1)
                 try {
                     int us = IntPtr.Size == 8 ? 16 : 8;           // UNICODE_STRING
                     int off = 4 + (IntPtr.Size == 8 ? 4 : 0) + 8;  // Size (+pad), LogonId
@@ -261,8 +263,8 @@ public static class GlimFs {
     [DllImport("advapi32.dll", SetLastError = true, EntryPoint = "AdjustTokenPrivileges")]
     static extern bool AdjustPrev(IntPtr tok, bool disableAll, ref TP tp, uint len, ref TP prev, out uint retLen);
 
-    // Rewrite's refusals (negative, so never a Windows error code).
-    public const int HardLink = -2, NullDacl = -3;
+    // Rewrite's refusal (negative, so never a Windows error code).
+    public const int NullDacl = -3;
     const AceFlags Inh = AceFlags.ObjectInherit | AceFlags.ContainerInherit;
     const AceFlags Odd = AceFlags.InheritOnly | AceFlags.NoPropagateInherit;
 
@@ -298,8 +300,10 @@ public static class GlimFs {
     // With SeRestorePrivilege (on only for the write) an elevated admin can
     // do this on folders SYSTEM or TrustedInstaller own.
     // Refused, never changed: a null or absent DACL (everyone allowed; a deny
-    // alone would leave nobody else any access: NullDacl). An item glim-agent
-    // owns gets Administrators as its owner in the same write (elevated).
+    // alone would leave nobody else any access: NullDacl). An item owned by
+    // glim-agent, or by a group every logon carries (Users, Everyone ...: its
+    // owner's implicit rights are glim-agent's too, review 5 L3), gets
+    // Administrators as its owner in the same write (elevated).
     // An existing explicit deny for `sid` is merged into the new one (masks
     // and inheritance OR'd, inherit-only / no-propagate dropped), never
     // narrowed. 0 on success, else a Windows error code or a refusal.
@@ -365,11 +369,12 @@ public static class GlimFs {
                 if ((keep & ControlFlags.DiscretionaryAclAutoInherited) != 0) keep |= ControlFlags.DiscretionaryAclAutoInheritRequired;
                 var nsd = new RawSecurityDescriptor(keep | ControlFlags.DiscretionaryAclPresent | ControlFlags.SelfRelative, null, null, null, acl);
                 var bin = new byte[nsd.BinaryLength]; nsd.GetBinaryForm(bin, 0);
-                // An item glim-agent OWNS: its owner's implicit right to change
-                // the DACL beats any deny (review 4 M1), so the owner becomes
-                // Administrators, in the same write (SeRestorePrivilege).
+                // An item glim-agent OWNS (itself or through a SID its logon
+                // carries): the owner's implicit right to change the DACL beats
+                // any deny (review 4 M1), so the owner becomes Administrators,
+                // in the same write (SeRestorePrivilege).
                 uint info = 4;
-                if (add && r.Owner != null && r.Owner == me) {
+                if (add && r.Owner != null && (r.Owner == me || Array.IndexOf(GlimAuthz.LogonSids(), r.Owner.Value) >= 0)) {
                     nsd = new RawSecurityDescriptor(keep | ControlFlags.DiscretionaryAclPresent | ControlFlags.SelfRelative, new SecurityIdentifier("S-1-5-32-544"), null, null, acl);
                     bin = new byte[nsd.BinaryLength]; nsd.GetBinaryForm(bin, 0);
                     info = 5;
@@ -506,7 +511,11 @@ public static class GlimFs {
     // Where a junction / mount point / symlink points, read from the link
     // itself (works when the target is gone). null if it isn't one or can't
     // be read. A relative symlink's target comes back as stored (relative).
-    public static string LinkTarget(string path) {
+    public static string LinkTarget(string path) { bool rel, dos; return LinkTarget(path, out rel, out dos); }
+    // The same; `relative` = the link itself says so (a symlink's flag, never
+    // guessed from the text); `dos` = the target is stored as \??\ ...
+    public static string LinkTarget(string path, out bool relative, out bool dos) {
+        relative = false; dos = false;
         IntPtr h = CreateFileW(Raw(path), 0, 7, IntPtr.Zero, 3, BACKUP | REPARSE, IntPtr.Zero);
         if (h == BAD) return null;
         IntPtr buf = Marshal.AllocHGlobal(16384);
@@ -518,9 +527,11 @@ public static class GlimFs {
             if (tag == 0xA0000003) pathStart = 16;        // junction / mount point
             else if (tag == 0xA000000C) pathStart = 20;   // symlink (has a 4-byte Flags field first)
             else return null;
+            if (tag == 0xA000000C) relative = (Marshal.ReadInt32(buf, 16) & 1) != 0;
             int subOff = Marshal.ReadInt16(buf, 8), subLen = Marshal.ReadInt16(buf, 10);
             int prOff = Marshal.ReadInt16(buf, 12), prLen = Marshal.ReadInt16(buf, 14);
             string sub = Marshal.PtrToStringUni(new IntPtr(buf.ToInt64() + pathStart + subOff), subLen / 2);
+            dos = sub.StartsWith(@"\??\");
             if (sub.StartsWith(@"\??\UNC\")) return @"\\" + sub.Substring(8);
             if (sub.StartsWith(@"\??\")) return sub.Substring(4);
             // Only the stored target counts, never the display name (review:
@@ -624,6 +635,7 @@ public static class GlimFs {
         public List<string> Unreadable = new List<string>();
         public List<string> Unlistable = new List<string>();
         public List<string> Links = new List<string>();        // links met (not entered)
+        public List<string> Unfinished = new List<string>();   // of Unlistable: those that kept changing (worth another try)
         public long Vanished;                                  // "not found" answers along the way (retried; see Walk)
         public long Items;
     }
@@ -643,8 +655,11 @@ public static class GlimFs {
     // changes then is reported. A change that leaves no trace while walking (an
     // item moved between two checks without being missed) can't be seen by any
     // walk: callers walk again at the end.
-    public static WalkResult Walk(string root, string mode, string[] sids, uint mask, GlimAuthz.Checker checker) {
+    // `skip`: items left out, with all below them (exact paths, any case).
+    public static WalkResult Walk(string root, string mode, string[] sids, uint mask, GlimAuthz.Checker checker) { return Walk(root, mode, sids, mask, checker, null); }
+    public static WalkResult Walk(string root, string mode, string[] sids, uint mask, GlimAuthz.Checker checker, string[] skip) {
         var w = new Walker { Root = root, Mode = mode, Sids = sids, Mask = mask, Checker = checker };
+        if (skip != null) foreach (var x in skip) w.Skip.Add(x.TrimEnd('\\'));
         w.Q.Enqueue(root);
         for (int round = 0; ; round++) {
             w.First = round == 0;
@@ -653,7 +668,7 @@ public static class GlimFs {
             System.Threading.Thread.Sleep(200);
             w.Resolve(round == Rounds);
             if (round == Rounds) {
-                foreach (var d in w.Churn) if (w.Hit.Add("L" + d)) w.Res.Unlistable.Add(d + " (kept changing while it was checked)");
+                foreach (var d in w.Churn) w.Say(d, "kept changing while it was checked");
                 return w.Res;
             }
             if (w.Churn.Count == 0) return w.Res;
@@ -672,6 +687,7 @@ public static class GlimFs {
         public Queue<string> Q = new Queue<string>();
         public HashSet<string> Churn = new HashSet<string>(StringComparer.Ordinal);    // to check again
         public HashSet<string> Stale = new HashSet<string>(StringComparer.Ordinal);    // no longer what was checked, with all below
+        public HashSet<string> Skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<long, string> Lost = new Dictionary<long, string>();         // vanished: id -> last path
 
         static string Up(string p, string root) {
@@ -694,8 +710,25 @@ public static class GlimFs {
             Stale.Add(stale); Churn.Add(Up(stale, Root));
         }
 
+        // What is wrong with an item with this descriptor ("" = nothing).
+        string Why(byte[] sd, bool real) {
+            if (Mode == "proof") {
+                // what the checker gets on it now, and (a real folder) on a
+                // file or folder created in it later
+                uint now = Checker.Granted(sd) & Mask;
+                uint later = real ? NewChildAccess(sd, Checker) & Mask : 0;
+                return (now | later) != 0 ? "now 0x" + now.ToString("X") + ", new items 0x" + later.ToString("X") : "";
+            }
+            // a real folder that new items inside wouldn't get a deny from
+            if (Mode == "nodeny") return real && !InhDeny(sd, Sids[0], Mask) ? "no inheritable deny" : "";
+            if (Mode == "explicit") return ExplicitGrant(sd, Sids, Mask);
+            uint g = Checker.Granted(sd) & Mask;
+            return g != 0 ? "0x" + g.ToString("X") : "";
+        }
+
         public void Judge(string dir) {
             var seen = new HashSet<string>(StringComparer.Ordinal);
+            bool mine = false;   // this call alone put `dir` on Churn
             for (int pass = 0; pass < Passes; pass++) {
                 int err; long did, was; var kids = List(dir, out err, out did);
                 // Listed, but not the folder whose permissions were judged.
@@ -710,10 +743,11 @@ public static class GlimFs {
                 bool lost = false;
                 foreach (var k in kids) {
                     if (!seen.Add(k.Path)) continue;
+                    if (Skip.Count > 0 && Skip.Contains(k.Path)) continue;
                     bool real = k.Dir && !k.Link;
                     long had;
                     if (real && Dirs.TryGetValue(k.Path, out had)) {
-                        if (had != k.Id) { Stale.Add(k.Path); Churn.Add(dir); }   // another folder under that name now
+                        if (had != k.Id) { Stale.Add(k.Path); Churn.Add(dir); mine = false; }   // another folder under that name now
                         continue;
                     }
                     int e2; long kid; byte[] sd = ReadSd(k.Path, out e2, out kid);
@@ -727,26 +761,16 @@ public static class GlimFs {
                     if (k.Link && Hit.Add("K" + k.Path)) Res.Links.Add(k.Path);
                     if (sd == null) { if (Hit.Add("U" + k.Path)) Res.Unreadable.Add(k.Path + " (error " + e2 + ")"); continue; }
                     if (First || real) Res.Items++;
-                    string why = "";
-                    if (Mode == "proof") {
-                        // what the checker gets on it now, and (a real folder)
-                        // on a file or folder created in it later
-                        uint now = Checker.Granted(sd) & Mask;
-                        uint later = real ? NewChildAccess(sd, Checker) & Mask : 0;
-                        if ((now | later) != 0) why = "now 0x" + now.ToString("X") + ", new items 0x" + later.ToString("X");
-                    } else if (Mode == "nodeny") {
-                        // a real folder that new items inside wouldn't get a deny from
-                        if (real && !InhDeny(sd, Sids[0], Mask)) why = "no inheritable deny";
-                    } else if (Mode == "explicit") {
-                        why = ExplicitGrant(sd, Sids, Mask);
-                    } else {
-                        uint g = Checker.Granted(sd);
-                        if ((g & Mask) != 0) why = "0x" + (g & Mask).ToString("X");
-                    }
+                    string why = Why(sd, real);
                     if (why.Length > 0 && Hit.Add("H" + k.Path)) { Res.Hits.Add(k.Path); Res.Details.Add(why); Res.HitIsDir.Add(real); }
                 }
-                if (!lost) return;       // a listing with nothing missing: settled
+                // A listing with nothing missing: settled, so an item missed by an
+                // earlier pass of this call is no reason to check it again
+                // (review 3 L-1; where that item went is looked up by its id).
+                if (!lost) { if (mine) Churn.Remove(dir); return; }
+                bool had0 = Churn.Contains(dir);
                 Missing(dir);            // (its own path may hold another folder by now)
+                if (!had0 && Churn.Contains(dir)) mine = true;
             }
         }
 
@@ -754,15 +778,25 @@ public static class GlimFs {
         public void Resolve(bool last) {
             var still = new Dictionary<long, string>();
             IntPtr vol = CreateFileW(Raw(Root), 0x80, 7, IntPtr.Zero, 3, BACKUP | REPARSE, IntPtr.Zero);
+            // "No such id" means deleted only where ids are what NTFS makes them.
+            var fs = new System.Text.StringBuilder(64); uint x1, x2, x3;
+            bool ntfs = vol != BAD && GetVolumeInformationByHandleW(vol, null, 0, out x1, out x2, out x3, fs, 64) && fs.ToString() == "NTFS";
             try {
                 foreach (var l in Lost) {
-                    string now = null; int e = 5;
-                    if (vol != BAD) PathOfId(vol, l.Key, out now, out e);
-                    if (e == 2 || e == 3 || e == 87) continue;                       // no such file any more: deleted
+                    string now = null; int e = 5; bool none = false;
+                    if (vol != BAD) PathOfId(vol, l.Key, out now, out e, out none);
+                    if (none && ntfs) continue;   // no such file any more: deleted
                     if (e != 0 || now == null) { if (last) Say(l.Value, "vanished; can't tell where it went (error " + e + ")"); else still[l.Key] = l.Value; continue; }
                     if (now == "") continue;   // deleted, still open somewhere
                     string r = Root.EndsWith("\\") ? Root : Root + "\\";
-                    if (!now.StartsWith(r, StringComparison.OrdinalIgnoreCase)) { Say(l.Value, "moved to " + now + " while it was checked"); continue; }
+                    if (!now.StartsWith(r, StringComparison.OrdinalIgnoreCase)) {
+                        // A file (a hard link losing a name here, or moved out),
+                        // judged where it is now: nothing wrong = nothing to say.
+                        int e3; long id3; byte[] sd3 = ReadSd(now, out e3, out id3);
+                        uint at = GetFileAttributesW(Raw(now));
+                        if (sd3 != null && id3 == l.Key && at != 0xFFFFFFFF && (at & 0x10) == 0 && Why(sd3, false) == "") continue;
+                        Say(l.Value, "moved to " + now + " while it was checked"); continue;
+                    }
                     // Under the root: in the spelling this walk uses for it.
                     now = r + now.Substring(r.Length);
                     Stale.Add(now); Churn.Add(Up(now, Root));
@@ -771,7 +805,7 @@ public static class GlimFs {
             Lost = still;
             if (!last && still.Count > 0) foreach (var p in still.Values) Churn.Add(Root == Up(p, Root) || Exists(Up(p, Root)) != 1 ? Root : Up(p, Root));
         }
-        void Say(string path, string what) { if (Hit.Add("L" + path)) Res.Unlistable.Add(path + " (" + what + ")"); }
+        public void Say(string path, string what) { if (Hit.Add("L" + path)) { Res.Unlistable.Add(path + " (" + what + ")"); Res.Unfinished.Add(path + " (" + what + ")"); } }
 
         // Folders no longer what was checked, and all below them: unknown again.
         public void Forget() {
@@ -785,18 +819,21 @@ public static class GlimFs {
     }
 
     [StructLayout(LayoutKind.Sequential)] struct FID { public uint Size; public int Type; public long Id; public long Pad; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool GetVolumeInformationByHandleW(IntPtr h, System.Text.StringBuilder name, uint nameLen, out uint serial, out uint maxComp, out uint flags, System.Text.StringBuilder fs, uint fsLen);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern IntPtr OpenFileById(IntPtr vol, ref FID id, uint access, uint share, IntPtr sa, uint flags);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern uint GetFinalPathNameByHandleW(IntPtr h, System.Text.StringBuilder buf, uint len, uint flags);
 
     // Where the file or folder with this id is now (the item itself, never a
-    // link's target). False + error: 87 (or 2, 3) = there is no such id any more.
-    static bool PathOfId(IntPtr vol, long id, out string path, out int error) {
-        path = null; error = 0;
+    // link's target). `none` = opening by id said there is no such one (87, 2,
+    // 3); the same codes from anything later mean nothing of the kind.
+    static bool PathOfId(IntPtr vol, long id, out string path, out int error, out bool none) {
+        path = null; error = 0; none = false;
         var d = new FID { Size = 24, Type = 0, Id = id };
         IntPtr h = OpenFileById(vol, ref d, 0x80, 7, IntPtr.Zero, BACKUP | REPARSE);
-        if (h == BAD) { error = Marshal.GetLastWin32Error(); return false; }
+        if (h == BAD) { error = Marshal.GetLastWin32Error(); none = error == 87 || Gone(error); return false; }
         try {
             // Deleted but still open somewhere: no name left, or going.
             IntPtr st = Marshal.AllocHGlobal(24);   // FILE_STANDARD_INFO: sizes (16), NumberOfLinks, DeletePending, Directory

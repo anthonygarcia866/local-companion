@@ -136,22 +136,27 @@ pub fn wait_for_previous(argv: &[String]) -> bool {
 /// Windows 10 and 11 show as a toast). It needs a window handle: any of
 /// Glim's windows still has one even with its page gone.
 fn notify(app: &AppHandle) {
+    notify_text(app, crate::i18n::t(NOTICE), 0x6c69);
+}
+
+/// The same, with any fixed text (also the agent sandbox's failed check). `id`
+/// is the short-lived icon's own: two notices can show at once.
+pub fn notify_text(app: &AppHandle, text: String, id: u32) {
     #[cfg(windows)]
     {
         use tauri::Manager;
         let Some(raw) = app.webview_windows().values().find_map(|w| w.hwnd().ok().map(|h| h.0 as isize)) else {
-            crate::log::line("relaunch: no window to notify from");
+            crate::log::line("notification: no window to notify from");
             return;
         };
-        let text = crate::i18n::t(NOTICE);
-        std::thread::spawn(move || unsafe { balloon(raw, &text) });
+        std::thread::spawn(move || unsafe { balloon(raw, &text, id) });
     }
     #[cfg(not(windows))]
-    let _ = app;
+    let _ = (app, text, id);
 }
 
 #[cfg(windows)]
-unsafe fn balloon(raw_hwnd: isize, text: &str) {
+unsafe fn balloon(raw_hwnd: isize, text: &str, id: u32) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -167,7 +172,7 @@ unsafe fn balloon(raw_hwnd: isize, text: &str) {
     let mut data: NOTIFYICONDATAW = std::mem::zeroed();
     data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     data.hWnd = HWND(raw_hwnd as *mut _);
-    data.uID = 0x6c69; // its own id: Glim's tray icon is untouched
+    data.uID = id; // its own id: Glim's tray icon is untouched
     data.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
     // The app icon tauri-build embeds (WINDOWS_APP_ICON_RESOURCE_ID).
     if let Ok(module) = GetModuleHandleW(PCWSTR::null()) {
@@ -178,7 +183,7 @@ unsafe fn balloon(raw_hwnd: isize, text: &str) {
     copy(&mut data.szInfoTitle, "Glim");
     copy(&mut data.szInfo, text);
     if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
-        crate::log::line("relaunch: the notification could not be shown");
+        crate::log::line("notification: could not be shown");
         return;
     }
     std::thread::sleep(std::time::Duration::from_secs(30));

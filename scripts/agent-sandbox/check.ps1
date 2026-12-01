@@ -218,6 +218,8 @@ foreach ($p in (Get-GlimPathFolders)) { $mustNotWrite[$p.ToLowerInvariant()] = $
 foreach ($p in (Get-GlimMissingPathParents)) { $mustNotWrite[$p.ToLowerInvariant()] = $p }
 foreach ($p in (Get-GlimPathAncestors)) { $mustNotWrite[$p.ToLowerInvariant()] = $p }
 foreach ($p in (Get-GlimPathFiles)) { $mustNotWrite[$p.ToLowerInvariant()] = $p }
+$inBox = @(Get-GlimPathInSandbox $sid)
+Report ($inBox.Count -eq 0) ('no PATH entry leads into a folder it may write' + $(if ($inBox.Count) { ': ' + ($inBox -join '; ') } else { '' }))
 foreach ($x in $GlimPathUnresolved) {
     Write-Host "NOT VERIFIED  PATH entry that doesn't resolve to a real folder: $x" -ForegroundColor Yellow
     $script:incomplete = $true
@@ -305,6 +307,18 @@ $w3 = [GlimFs]::SameFile('C:\GlimAgent\work\.glim-keep', "D:PAI(A;;FA;;;SY)(A;;F
 Report ($w3 -eq '') ("C:\GlimAgent\work\.glim-keep keeps work from being emptied" + $(if ($w3) { " ($w3)" } else { '' }))
 $extra = @(Get-ChildItem -LiteralPath 'C:\GlimAgent' -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'work' })
 Report ($extra.Count -eq 0) ("C:\GlimAgent holds nothing but work" + $(if ($extra.Count) { " (also: " + (($extra | ForEach-Object Name) -join ', ') + ")" } else { '' }))
+
+# ── Information only: its Claude Code copy against yours (owner 2026-11-29) ──
+$cp = Join-Path $env:ProgramW6432 'GlimAgentTools\claude.exe'
+$mn = Join-Path $env:APPDATA 'npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe'
+if (Test-Path -LiteralPath (Split-Path $cp -Parent)) {
+    $tp = @(Get-GlimToolsProblems)
+    $tp | ForEach-Object { Write-Host "      $_" -ForegroundColor Red }
+    Report ($tp.Count -eq 0) 'its tools folder, the update script and log in it, and the update task: only SYSTEM / Administrators can change them'
+}
+$cv = if (Test-Path -LiteralPath $cp) { (Get-Item -LiteralPath $cp).VersionInfo.ProductVersion } else { 'not installed (tools.ps1)' }
+$mv = if (Test-Path -LiteralPath $mn) { (Get-Item -LiteralPath $mn).VersionInfo.ProductVersion } else { 'not found' }
+Write-Host "info  Claude Code: glim-agent's copy $cv, yours $mv$(if ($cv -ne $mv) { ' (not the same: run the update runbook)' })" -ForegroundColor DarkGray
 
 # ── Information only: its logon works ───────────────────────────────────────
 $plain = Read-GlimCredential 'Glim/AgentUserPassword'

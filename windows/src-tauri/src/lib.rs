@@ -2709,6 +2709,12 @@ pub fn run() {
                         });
                     }),
                 );
+                // The agent sandbox's quick check (owner 2026-11-26): at each
+                // lease and daily; a failure shows a Windows notification with a
+                // fixed text (owner 2026-12-01: not the phone; Muse forwards later).
+                let rs = handle.clone();
+                remote::sandbox::set_alert(Box::new(move || relaunch::notify_text(&rs, i18n::t(remote::sandbox::ALERT), 0x6c6a)));
+                remote::sandbox::watch_daily();
                 keepalive::start(
                     move || ka.try_state::<Shared>().map(|s| s.settings.lock().unwrap().clone()).unwrap_or_default(),
                     move |settings, project| {
