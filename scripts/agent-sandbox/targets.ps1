@@ -246,6 +246,56 @@ function Get-GlimFirewallRules([int]$ProxyPort = 47643) {
        Remote = $null; Port = @("1-$below", "$above-65535") }
     @{ Name = 'GlimAgent-Out-Udp'; Display = 'Glim agent: block UDP'; Dir = 'Outbound'; Proto = 'UDP'; Remote = $null; Port = $null }
     @{ Name = 'GlimAgent-In'; Display = 'Glim agent: block inbound'; Dir = 'Inbound'; Proto = 'Any'; Remote = $null; Port = $null }
+    # PC-wide, for every user (owner 2026-12-01): Windows makes SMB (shared
+    # folder) connections itself, outside any rule that names a user. Port 445
+    # (and 139) only to this PC, private, link-local and Tailscale (100.64/10)
+    # addresses; Windows' own TCP connections (SMB above all) to no other port.
+    @{ Name = 'GlimPc-Smb-Internet'; Display = 'Glim PC-wide: block SMB to the internet'; Dir = 'Outbound'; Proto = 'TCP'; All = $true
+       Remote = @('0.0.0.0-9.255.255.255', '11.0.0.0-100.63.255.255', '100.128.0.0-126.255.255.255', '128.0.0.0-169.253.255.255', '169.255.0.0-172.15.255.255', '172.32.0.0-192.167.255.255', '192.169.0.0-255.255.255.255',
+                  '::2-fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff', 'fe00::-fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff', 'fec0::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'); Port = @('139', '445') }
+    @{ Name = 'GlimPc-Smb-Ports'; Display = 'Glim PC-wide: block SMB on any port but 445'; Dir = 'Outbound'; Proto = 'TCP'; All = $true; Program = 'System'
+       Remote = $null; Port = @('1-444', '446-65535') }
+}
+# The PC-wide settings (owner 2026-12-01), each with what Windows had before
+# (remove.ps1 puts that back): WebDAV's service off, SMB's other ports and QUIC
+# off by policy (the SMB client's driver, mrxsmb.sys, reads these two).
+$GlimSmbPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\LanmanWorkstation'
+$GlimSmbOff = @('EnableAlternativePorts', 'EnableSMBQUIC')
+function Get-GlimRegValue([string]$Key, [string]$Name) {
+    $x = Get-ItemProperty -LiteralPath $Key -Name $Name -ErrorAction SilentlyContinue
+    if ($null -eq $x) { return $null }
+    $x.$Name
+}
+# WebClient's start type: 4 = disabled. $null = the service isn't on this PC.
+function Get-GlimWebClientStart { Get-GlimRegValue 'HKLM:\SYSTEM\CurrentControlSet\Services\WebClient' 'Start' }
+# Everything setup.ps1 steps 8 and 9 make that isn't so now (nothing = all in
+# place): the rules, stored and as Windows applies them, the firewall itself,
+# and the PC-wide settings. Reads only; no elevation needed.
+function Get-GlimNetworkProblems([string]$Sid, [int]$ProxyPort = 47643) {
+    $want = @(Get-GlimFirewallRules $ProxyPort)
+    $rules = @(Get-NetFirewallRule -Group 'Glim agent sandbox' -ErrorAction SilentlyContinue)
+    if ($rules.Count -ne $want.Count) { "$($rules.Count) of the $($want.Count) 'Glim agent sandbox' firewall rules" }
+    foreach ($w in $want) {
+        $h = @($rules | Where-Object { $_.Name -eq $w.Name })
+        if ($h.Count -ne 1) { "firewall rule '$($w.Display)' is missing"; continue }
+        $diff = Get-GlimFirewallDiff $h[0] $w $Sid
+        if ($diff) { "firewall rule '$($w.Display)' changed: $diff" }
+        # As applied: a rule can be stored and still not count (a policy that
+        # ignores local rules, for one).
+        $a = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name $w.Name -ErrorAction SilentlyContinue)
+        if ($a.Count -ne 1 -or "$($a[0].Enabled)" -ne 'True' -or "$($a[0].PrimaryStatus)" -in 'Error', 'Degraded') { "Windows isn't applying firewall rule '$($w.Display)'" }
+    }
+    foreach ($p in @(Get-NetFirewallProfile -PolicyStore ActiveStore)) {
+        if ("$($p.Enabled)" -ne 'True') { "Windows Firewall is off for the $($p.Name) profile" }
+        if ("$($p.AllowLocalFirewallRules)" -eq 'False') { "a policy makes Windows ignore this PC's own firewall rules ($($p.Name) profile)" }
+    }
+    $wc = Get-GlimWebClientStart
+    if ($null -ne $wc) {
+        if ($wc -ne 4) { "the WebClient service (WebDAV) isn't disabled" }
+        $sv = Get-Service -Name WebClient -ErrorAction SilentlyContinue
+        if ($sv -and "$($sv.Status)" -ne 'Stopped') { "the WebClient service (WebDAV) is $($sv.Status)" }
+    }
+    foreach ($n in $GlimSmbOff) { $v = Get-GlimRegValue $GlimSmbPolicy $n; if ($null -eq $v -or $v -ne 0) { "SMB policy $n isn't 0" } }
 }
 # Addresses as first-last pairs, sorted: Windows may show a range as a subnet.
 function Get-GlimAddressSet($List) {
@@ -271,13 +321,18 @@ function Get-GlimFirewallDiff($Have, $Want, [string]$Sid) {
     $ap = $Have | Get-NetFirewallApplicationFilter
     $sv = $Have | Get-NetFirewallServiceFilter
     $it = $Have | Get-NetFirewallInterfaceTypeFilter
+    $il = $Have | Get-NetFirewallInterfaceFilter
+    $all = $Want.ContainsKey('All')
+    $prog = if ($Want.ContainsKey('Program')) { $Want.Program } else { 'Any' }
     $bad = @()
     if ("$($Have.Enabled)" -ne 'True') { $bad += 'off' }
     if ("$($Have.Action)" -ne 'Block') { $bad += "action $($Have.Action)" }
     if ("$($Have.Direction)" -ne $Want.Dir) { $bad += "direction $($Have.Direction)" }
     if ("$($Have.Profile)" -ne 'Any') { $bad += "profile $($Have.Profile)" }
-    # Exactly one entry, for it (Windows may add an owner in front).
-    if ("$($sf.LocalUser)" -notmatch ('^(O:[A-Z]{2})?(G:[A-Z]{2})?' + [regex]::Escape((Get-GlimFirewallUser $Sid)) + '$')) { $bad += 'the user' }
+    # Exactly one entry, for it (Windows may add an owner in front); a PC-wide
+    # rule names nobody.
+    if ($all) { if ("$($sf.LocalUser)" -ne 'Any') { $bad += 'a user' } }
+    elseif ("$($sf.LocalUser)" -notmatch ('^(O:[A-Z]{2})?(G:[A-Z]{2})?' + [regex]::Escape((Get-GlimFirewallUser $Sid)) + '$')) { $bad += 'the user' }
     if ("$($pf.Protocol)" -ne $Want.Proto) { $bad += "protocol $($pf.Protocol)" }
     $ra = @($af.RemoteAddress) -join ','
     $sameA = if (-not $Want.Remote) { $ra -eq 'Any' } else { try { (Get-GlimAddressSet $af.RemoteAddress) -eq (Get-GlimAddressSet $Want.Remote) } catch { $false } }
@@ -285,7 +340,9 @@ function Get-GlimFirewallDiff($Have, $Want, [string]$Sid) {
     $rp = @($pf.RemotePort | Sort-Object) -join ','
     if ($rp -ne $(if ($Want.Port) { @($Want.Port | Sort-Object) -join ',' } else { 'Any' })) { $bad += "ports $rp" }
     if ("$($af.LocalAddress)" -ne 'Any' -or "$($pf.LocalPort)" -ne 'Any') { $bad += 'a local address or port' }
-    if ("$($ap.Program)" -ne 'Any' -or ("$($ap.Package)" -and "$($ap.Package)" -ne 'Any') -or "$($sv.Service)" -ne 'Any' -or "$($it.InterfaceType)" -ne 'Any') { $bad += 'a program, service or interface' }
+    if ("$($sf.RemoteUser)" -ne 'Any' -or "$($sf.RemoteMachine)" -ne 'Any' -or "$($sf.Authentication)" -ne 'NotRequired') { $bad += 'a remote user or sign-in' }
+    if ("$($il.InterfaceAlias)" -ne 'Any') { $bad += "interface $($il.InterfaceAlias)" }
+    if ("$($ap.Program)" -ne $prog -or ("$($ap.Package)" -and "$($ap.Package)" -ne 'Any') -or "$($sv.Service)" -ne 'Any' -or "$($it.InterfaceType)" -ne 'Any') { $bad += 'a program, service or interface' }
     $bad -join ', '
 }
 
