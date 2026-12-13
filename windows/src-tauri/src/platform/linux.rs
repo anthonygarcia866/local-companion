@@ -275,7 +275,7 @@ pub fn launch_detached(_command: &str, _folder: &std::path::Path) -> Result<(), 
 pub fn kill_tree(_pid: u32) {}
 
 /// Keep-alive is Windows-only for now.
-pub fn start_in_console(_command: &str, _folder: &std::path::Path, _env: &[(&str, &str)], _new_console: bool) -> Result<std::process::Child, String> {
+pub fn start_in_console(_command: &str, _folder: &std::path::Path, _env: &[(&str, &str)], _new_console: bool, _capture: bool) -> Result<std::process::Child, String> {
     Err("couldn't start".into())
 }
 

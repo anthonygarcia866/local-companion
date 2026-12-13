@@ -470,6 +470,8 @@ export interface KeepAliveEntry {
   at: number;
   lastExit: number | null;
   why: string;
+  /** Its last exit asked for a login (owner 2026-12-12). */
+  loginNeeded?: boolean;
   failedLastHour: number;
 }
 
@@ -503,6 +505,9 @@ export interface ClaudeAccountView {
   signedIn: boolean;
   /** The cloud client acting for it ("account-1" ...). */
   client: string;
+  /** Keep-alive's server for it exited asking for a login (the login file
+   * can be there and expired; owner 2026-12-12). */
+  loginExpired?: boolean;
 }
 
 /** One cloud client: never more of its key than the fingerprint. */

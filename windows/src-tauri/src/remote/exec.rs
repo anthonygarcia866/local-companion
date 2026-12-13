@@ -600,7 +600,7 @@ impl Exec for RealExec {
                     None => {
                         let folder = f.to_string_lossy().into_owned();
                         let line = crate::keepalive::launch_line_for(&exe.to_string_lossy(), &folder, &scope.account);
-                        crate::platform::start_in_console(&line, &f, &[(crate::keepalive::ENV_NAME, crate::keepalive::ENV_VALUE), (var, dir.as_str())], true)?;
+                        crate::platform::start_in_console(&line, &f, &[(crate::keepalive::ENV_NAME, crate::keepalive::ENV_VALUE), (var, dir.as_str())], true, false)?;
                         // Remote control names its sessions itself, later: none here.
                         Ok(format!("{repo}: started a remote-control session as {}", scope.account.name).into())
                     }

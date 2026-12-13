@@ -479,7 +479,10 @@ pub fn launch_detached(command: &str, folder: &std::path::Path) -> Result<(), St
 /// no visible console or Terminal window appears). Tied to Glim's life (it
 /// closes when Glim quits). `new_console` false (tests) gives it no console
 /// at all and no output.
-pub fn start_in_console(command: &str, folder: &std::path::Path, env: &[(&str, &str)], new_console: bool) -> Result<std::process::Child, String> {
+/// With `capture` (keep-alive, owner 2026-12-12), its stdout and stderr are
+/// pipes the caller reads (the last lines go to glim.log when it exits);
+/// stdin stays the windowless console.
+pub fn start_in_console(command: &str, folder: &std::path::Path, env: &[(&str, &str)], new_console: bool, capture: bool) -> Result<std::process::Child, String> {
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
     let mut c = Command::new("cmd.exe");
@@ -498,6 +501,9 @@ pub fn start_in_console(command: &str, folder: &std::path::Path, env: &[(&str, &
     }
     if new_console {
         c.creation_flags(CREATE_NO_WINDOW);
+        if capture {
+            c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
     } else {
         no_console(&mut c).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     }

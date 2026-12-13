@@ -141,11 +141,14 @@ pub struct AccountView {
     pub config_dir: String,
     pub signed_in: bool,
     pub client: String,
+    /// Keep-alive's server for it exited asking for a login (lib.rs fills
+    /// it in from keepalive.rs; the login file can be there and expired).
+    pub login_expired: bool,
 }
 
 pub fn views(list: &[ClaudeAccount], home: &Path) -> Vec<AccountView> {
     list.iter()
-        .map(|a| AccountView { name: a.name.clone(), config_dir: config_dir(a, home).to_string_lossy().into_owned(), signed_in: signed_in(a, home), client: a.client.clone() })
+        .map(|a| AccountView { name: a.name.clone(), config_dir: config_dir(a, home).to_string_lossy().into_owned(), signed_in: signed_in(a, home), client: a.client.clone(), login_expired: false })
         .collect()
 }
 
