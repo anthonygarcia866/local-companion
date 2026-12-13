@@ -39,3 +39,11 @@ test("accounts: Add and Remove go to Rust", async () => {
   assert.deepEqual(sent("accounts_remove").at(-1), { name: "Claude3" });
   assert.equal(roleText(el, "account").length, 1);
 });
+
+test("accounts: a login file that keep-alive saw expire reads Login expired (owner 2026-12-12)", async () => {
+  replies.set("accounts_status", [acct("Claude", "C:\Users\someone\.claude", true, "account-1"), { ...acct("Claude2", "C:\Users\someone\.claude2", true, ""), loginExpired: true }]);
+  const el = accountsSection();
+  await tick();
+  assert.deepEqual(roleText(el, "account-state"), ["Signed in", "Login expired: run claude with this config folder once"]);
+  assert.equal(signedInText({ ...acct("x", "", false, ""), loginExpired: true }), "Needs login", "no login file: still Needs login");
+});

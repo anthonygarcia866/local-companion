@@ -56,6 +56,9 @@ pub enum Kind {
     Watch,
     /// Keep-alive (keepalive.rs): 3 restarts ended within an hour.
     KeepAlive,
+    /// Keep-alive (owner 2026-12-12): a server's output says its Claude
+    /// account must log in again; the project argument is the account's name.
+    KeepAliveLogin,
     /// The remote courier's relay line has been down 10 minutes
     /// (remote::courier::Outage), and it's back (owner 2026-11-15).
     RelayDown,
@@ -73,6 +76,7 @@ impl Kind {
             Kind::Test => "test",
             Kind::Watch => "watch",
             Kind::KeepAlive => "keep-alive",
+            Kind::KeepAliveLogin => "keep-alive login",
             Kind::RelayDown => "relay down",
             Kind::RelayBack => "relay back",
         }
@@ -122,6 +126,8 @@ pub fn message(kind: Kind, agent: &str, project: Option<&str>) -> String {
         Kind::Test => "Test notification from Glim".into(),
         Kind::Watch => format!("{who}: what you asked Glim to watch for happened"),
         Kind::KeepAlive => format!("{who}: remote control stopped 3 times in an hour"),
+        // `project` is the account's name here, never a folder.
+        Kind::KeepAliveLogin => format!("{} needs a login: run claude with its config folder once", project.unwrap_or("A Claude account")),
         // Fixed texts: nothing about the tasks, the relay or the network.
         Kind::RelayDown => "Glim's remote tasks link has been down for 10 minutes".into(),
         Kind::RelayBack => "Glim's remote tasks link is back".into(),
@@ -140,7 +146,7 @@ pub fn wanted(settings: &Settings, kind: Kind) -> bool {
             // Asked for by voice, each time: the master switch is enough.
             Kind::Watch => true,
             // The owner turned keep-alive on: the master switch is enough.
-            Kind::KeepAlive => true,
+            Kind::KeepAlive | Kind::KeepAliveLogin => true,
             // The owner turned Remote tasks on: the master switch is enough.
             Kind::RelayDown | Kind::RelayBack => true,
         }
@@ -344,7 +350,8 @@ pub async fn notify(settings: &Settings, kind: Kind, pill_id: &str, project: &st
         crate::log::line(format!("phone: dropped {} (rate limit)", kind.name()));
         return Ok(());
     }
-    let project = settings.phone.include_project.then(|| clean_project(project)).flatten();
+    // A login ping names the account (not a project): always included.
+    let project = if kind == Kind::KeepAliveLogin { clean_project(project) } else { settings.phone.include_project.then(|| clean_project(project)).flatten() };
     let text = message(kind, &agent_label(pill_id), project.as_deref());
     let endpoint = Url::parse(ENDPOINT).map_err(|e| e.to_string())?;
     let sent = match net::push_request(Method::POST, &endpoint, TIMEOUT) {

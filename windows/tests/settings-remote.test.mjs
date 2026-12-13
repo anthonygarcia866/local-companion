@@ -34,6 +34,7 @@ test("status lines", () => {
   assert.equal(clock(at), "14:05");
   assert.equal(entryState(entry({ at }), true), "Running since 14:05");
   assert.equal(entryState(entry({ state: "waiting", lastExit: 1, at }), true), "Stopped (exit code 1); starting again at 14:05");
+  assert.equal(entryState(entry({ state: "waiting", lastExit: 1, at, loginNeeded: true }), true), "Needs a login: run claude with its config folder once; trying again at 14:05");
   assert.match(entryState(entry({ state: "start-failed", why: "no claude", at }), true), /Couldn't start \(no claude\)/);
   assert.equal(entryState(entry(), false), "Off");
 });

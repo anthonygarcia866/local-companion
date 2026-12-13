@@ -32,7 +32,9 @@ export function entryState(e: KeepAliveEntry, on: boolean): string {
   if (!on) return t("Off");
   switch (e.state) {
     case "running": return t("Running since {time}", { time: clock(e.at) });
-    case "waiting": return t("Stopped (exit code {code}); starting again at {time}", { code: String(e.lastExit ?? "?"), time: clock(e.at) });
+    case "waiting":
+      if (e.loginNeeded) return t("Needs a login: run claude with its config folder once; trying again at {time}", { time: clock(e.at) });
+      return t("Stopped (exit code {code}); starting again at {time}", { code: String(e.lastExit ?? "?"), time: clock(e.at) });
     case "start-failed": return t("Couldn't start ({why}); trying again at {time}", { why: e.why, time: clock(e.at) });
     default: return t("Starting…");
   }

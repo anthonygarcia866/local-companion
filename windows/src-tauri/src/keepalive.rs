@@ -27,6 +27,16 @@
 // Glim itself makes no network call here; Claude Code's remote control,
 // once started, connects to Anthropic (the consent card says so).
 //
+// When a folder's server exits (owner 2026-12-12), its last OUTPUT_LINES
+// lines of output (stdout and stderr, read from pipes; links, ids and
+// anything token-like replaced, OUTPUT_LINE_CHARS each at most) go to
+// glim.log. If they say the account must log in again (an expired login: a
+// background server can't renew it), the log and the phone say so
+// ("Claude2 needs a login: run claude with its config folder once", once a
+// day at most) instead of the 3-restarts ping, and Settings → Accounts shows
+// it until a run stays up LOGIN_OK_S. It keeps trying with backoff, so it
+// comes back by itself once the account is logged in.
+//
 // Tests use a fake launcher and clock (backoff, alert, the list), and one
 // test runs a fake command for real.
 
@@ -46,6 +56,13 @@ pub const ALERT_WINDOW_S: u64 = 3600;
 pub const MAX_FOLDERS: usize = 8;
 /// The desktop app's id in the list (and in status).
 pub const DESKTOP: &str = "desktop";
+/// Lines of a server's output kept for the log when it exits.
+pub const OUTPUT_LINES: usize = 5;
+pub const OUTPUT_LINE_CHARS: usize = 200;
+/// A run this long means the account's login works again.
+pub const LOGIN_OK_S: u64 = 60;
+/// The login ping, at most this often per entry.
+pub const LOGIN_PING_S: u64 = 86_400;
 
 /// Settings → Remote, as settings.json keeps it. Rust-owned.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +175,124 @@ fn id_parts(id: &str) -> (&str, &str) {
     id.split_once('|').unwrap_or((id, ""))
 }
 
+/// The account as the log and the phone name it: its name, or "Claude" for
+/// the default one (letters, digits, spaces and - _ . only, 24 at most).
+fn account_label(spec: &Spec) -> String {
+    let raw = match spec.account() {
+        "" => "Claude",
+        a => a,
+    };
+    let clean: String = raw.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')).take(24).collect();
+    if clean.trim().is_empty() { "A Claude account".into() } else { clean.trim().to_string() }
+}
+
+/// One line of a server's output as glim.log may keep it: no terminal
+/// escapes or control characters; a link becomes <link>, anything that looks
+/// like a key, token or id (a long run of letters, digits, - and _, or
+/// sk-…, env_…, session_…) becomes <id>; OUTPUT_LINE_CHARS at most.
+pub fn clean_output_line(raw: &str) -> String {
+    // Terminal escapes (ESC [ … letter, ESC ] … BEL/ESC \) out first.
+    let mut plain = String::with_capacity(raw.len());
+    let mut it = raw.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            match it.peek() {
+                Some('[') => {
+                    it.next();
+                    while let Some(&n) = it.peek() {
+                        it.next();
+                        if n.is_ascii_alphabetic() || n == '~' {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    it.next();
+                    while let Some(n) = it.next() {
+                        if n == '\u{7}' || (n == '\u{1b}' && it.peek() == Some(&'\\')) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        plain.push(if c.is_control() { ' ' } else { c });
+    }
+    let words: Vec<String> = plain
+        .split_whitespace()
+        .map(|w| {
+            let lower = w.to_ascii_lowercase();
+            let core: String = w.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+            if lower.contains("://") || lower.starts_with("www.") {
+                "<link>".to_string()
+            } else if ["sk-", "env_", "session_", "ccpool_", "ghp_", "gho_", "github_pat_"].iter().any(|p| lower.trim_start_matches(|c: char| !c.is_ascii_alphanumeric()).starts_with(p))
+                || (core.len() >= 24 && core.chars().any(|c| c.is_ascii_digit()) && core.chars().any(|c| c.is_ascii_alphabetic()))
+            {
+                "<id>".to_string()
+            } else {
+                w.to_string()
+            }
+        })
+        .collect();
+    words.join(" ").chars().take(OUTPUT_LINE_CHARS).collect()
+}
+
+/// The last lines say the account has to log in again (an expired or
+/// missing login: Claude Code tells you to run /login, or the API refused
+/// the token). Only asked of a server that exited.
+pub fn asks_for_login(lines: &[String]) -> bool {
+    const SIGNS: [&str; 10] = ["/login", "not logged in", "please log in", "log in again", "login expired", "oauth token", "token has expired", "token expired", "authentication_error", "invalid api key"];
+    lines.iter().any(|l| {
+        let l = l.to_ascii_lowercase();
+        SIGNS.iter().any(|s| l.contains(s)) || (l.contains("401") && (l.contains("auth") || l.contains("unauthorized")))
+    })
+}
+
+/// The last OUTPUT_LINES lines read from a child's pipes.
+#[derive(Default)]
+pub struct Tail(std::sync::Mutex<VecDeque<String>>);
+
+impl Tail {
+    pub fn push(&self, raw: &str) {
+        let line = clean_output_line(raw);
+        if line.is_empty() {
+            return;
+        }
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(line);
+        while q.len() > OUTPUT_LINES {
+            q.pop_front();
+        }
+    }
+    pub fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+    }
+}
+
+/// Reads a pipe to its end on a thread of its own, line by line (lossy
+/// UTF-8, \r too ends a line), into `tail`. The pipe is always drained, so
+/// the server never blocks on a full one.
+fn drain(pipe: impl std::io::Read + Send + 'static, tail: std::sync::Arc<Tail>) {
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut r = std::io::BufReader::new(pipe);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match r.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    for part in String::from_utf8_lossy(&buf).split('\r') {
+                        tail.push(part);
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// What should be running now, from Settings: nothing unless on and consented.
 pub fn wanted(s: &KeepAliveSettings) -> Vec<Spec> {
     if !(s.on && s.consented) {
@@ -194,6 +329,10 @@ pub trait Running: Send {
     /// Some(exit code; -1 unknown) once it has ended.
     fn exited(&mut self) -> Option<i32>;
     fn stop(&mut self);
+    /// Its last lines of output, already cleaned (clean_output_line).
+    fn last_output(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Starts entries (real in the app, fake in tests).
@@ -242,9 +381,20 @@ enum Phase {
     StartFailed { until: u64, why: String },
 }
 
+#[derive(Default)]
 struct Slot {
     phase: Phase,
     backoff: Backoff,
+    /// Its last exit said the account must log in again (cleared by a run
+    /// of LOGIN_OK_S).
+    login_needed: bool,
+    login_pinged_at: Option<u64>,
+}
+
+impl Default for Phase {
+    fn default() -> Self {
+        Phase::Waiting { until: 0, last_exit: 0 }
+    }
 }
 
 /// What Settings shows for an entry.
@@ -266,13 +416,19 @@ pub struct EntryView {
     pub why: String,
     /// Restarts that ended within the last hour.
     pub failed_last_hour: usize,
+    /// Its last exit said the account must log in again.
+    pub login_needed: bool,
 }
 
 /// Something the supervisor wants said.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Started(String),
-    Exited(String, i32),
+    /// The entry's id, its account ("" = the default one), the exit code,
+    /// its last lines of output (cleaned) and whether they ask for a login.
+    Exited { id: String, account: String, code: i32, output: Vec<String>, login: bool },
+    /// The account must log in again: ping (at most once a day per entry).
+    LoginNeeded(String),
     /// Three restarts ended within an hour: ping the phone (the folder's
     /// name, or "" for the desktop app).
     Alert(String),
@@ -305,20 +461,37 @@ impl Supervisor {
             let slot = match slot {
                 std::collections::btree_map::Entry::Vacant(v) => {
                     let phase = launch(spec, now, false, launcher, &mut events, &id);
-                    v.insert(Slot { phase, backoff: Backoff::default() });
+                    v.insert(Slot { phase, ..Default::default() });
                     continue;
                 }
                 std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
             };
             let next = match &mut slot.phase {
-                Phase::Running { child, since, restart } => child.exited().map(|code| {
-                    events.push(Event::Exited(id.clone(), code));
-                    let (delay, alert) = slot.backoff.exited(now, now.saturating_sub(*since), *restart);
-                    if alert {
-                        events.push(Event::Alert(name.clone()));
+                Phase::Running { child, since, restart } => match child.exited() {
+                    Some(code) => {
+                        let output = child.last_output();
+                        let login = asks_for_login(&output);
+                        events.push(Event::Exited { id: id.clone(), account: spec.account().to_string(), code, output, login });
+                        let (delay, alert) = slot.backoff.exited(now, now.saturating_sub(*since), *restart);
+                        slot.login_needed = login;
+                        if login {
+                            // Restarting won't fix it: say what will, once a day.
+                            if slot.login_pinged_at.is_none_or(|t| now.saturating_sub(t) >= LOGIN_PING_S) {
+                                slot.login_pinged_at = Some(now);
+                                events.push(Event::LoginNeeded(account_label(spec)));
+                            }
+                        } else if alert {
+                            events.push(Event::Alert(name.clone()));
+                        }
+                        Some(Phase::Waiting { until: now + delay, last_exit: code })
                     }
-                    Phase::Waiting { until: now + delay, last_exit: code }
-                }),
+                    None => {
+                        if slot.login_needed && now.saturating_sub(*since) >= LOGIN_OK_S {
+                            slot.login_needed = false;
+                        }
+                        None
+                    }
+                },
                 Phase::Waiting { until, .. } | Phase::StartFailed { until, .. } if now >= *until => Some(launch(spec, now, true, launcher, &mut events, &id)),
                 _ => None,
             };
@@ -388,9 +561,10 @@ impl Supervisor {
                     Spec::AccountFolder(f, a) => (f.clone(), command_line_for(f, a)),
                     Spec::Desktop => (String::new(), String::new()),
                 };
-                let mut v = EntryView { id: id.clone(), folder, command, account: spec.account().to_string(), state: "off", at: 0, last_exit: None, why: String::new(), failed_last_hour: 0 };
+                let mut v = EntryView { id: id.clone(), folder, command, account: spec.account().to_string(), state: "off", at: 0, last_exit: None, why: String::new(), failed_last_hour: 0, login_needed: false };
                 if let Some(slot) = self.slots.get(&id) {
                     v.failed_last_hour = slot.backoff.failed.len();
+                    v.login_needed = slot.login_needed;
                     match &slot.phase {
                         Phase::Running { since, .. } => (v.state, v.at) = ("running", *since),
                         Phase::Waiting { until, last_exit } => (v.state, v.at, v.last_exit) = ("waiting", *until, Some(*last_exit)),
@@ -415,10 +589,29 @@ fn launch(spec: &Spec, now: u64, restart: bool, launcher: &dyn Launcher, events:
 
 // ── The real launcher ─────────────────────────────────────────────────────────
 
-/// A folder entry's process, or the desktop app (watched by its process).
-struct Child(std::process::Child);
+/// A folder entry's process, or the desktop app (watched by its process),
+/// with the last lines of its output.
+struct Child(std::process::Child, std::sync::Arc<Tail>);
+
+impl Child {
+    fn captured(mut c: std::process::Child) -> Self {
+        let tail = std::sync::Arc::new(Tail::default());
+        if let Some(out) = c.stdout.take() {
+            drain(out, tail.clone());
+        }
+        if let Some(err) = c.stderr.take() {
+            drain(err, tail.clone());
+        }
+        Child(c, tail)
+    }
+}
 
 impl Running for Child {
+    fn last_output(&self) -> Vec<String> {
+        // The pipes close as it exits: give the readers a moment to finish.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        self.1.lines()
+    }
     fn exited(&mut self) -> Option<i32> {
         match self.0.try_wait() {
             Ok(Some(s)) => Some(s.code().unwrap_or(-1)),
@@ -518,15 +711,15 @@ impl Launcher for RealLauncher {
                 crate::runbooks::allowed_folder(folder)?;
                 // The default account: no CLAUDE_CONFIG_DIR, even inherited.
                 let env = [(ENV_NAME, ENV_VALUE), (crate::accounts::CONFIG_DIR_VAR, "")];
-                let child = crate::platform::start_in_console(&self.command_for(folder, None)?, std::path::Path::new(folder), &env, self.new_console())?;
-                Ok(Box::new(Child(child)))
+                let child = crate::platform::start_in_console(&self.command_for(folder, None)?, std::path::Path::new(folder), &env, self.new_console(), true)?;
+                Ok(Box::new(Child::captured(child)))
             }
             Spec::AccountFolder(folder, account) => {
                 crate::runbooks::allowed_folder(folder)?;
                 let (var, dir) = crate::accounts::env(account);
                 let env = [(ENV_NAME, ENV_VALUE), (var, dir.as_str())];
-                let child = crate::platform::start_in_console(&self.command_for(folder, Some(account))?, std::path::Path::new(folder), &env, self.new_console())?;
-                Ok(Box::new(Child(child)))
+                let child = crate::platform::start_in_console(&self.command_for(folder, Some(account))?, std::path::Path::new(folder), &env, self.new_console(), true)?;
+                Ok(Box::new(Child::captured(child)))
             }
         }
     }
@@ -557,6 +750,15 @@ pub fn accounts_to_run(s: &crate::settings::Settings) -> Vec<crate::accounts::Cl
     crate::accounts::list(&s.claude_accounts, &home).into_iter().filter(|a| a.config_dir.is_empty() || crate::accounts::signed_in(a, &home)).collect()
 }
 
+/// Whether a keep-alive server of this account ("" = the default one) last
+/// exited asking for a login (and hasn't stayed up LOGIN_OK_S since).
+pub fn login_needed(account: &str) -> bool {
+    let sup = SUPERVISOR.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(sup) = sup.as_ref() else { return false };
+    let want = account.to_ascii_lowercase();
+    sup.slots.iter().any(|(id, slot)| slot.login_needed && id != DESKTOP && id_parts(id).1 == want)
+}
+
 /// Settings → Remote's status lines: each folder once per account.
 pub fn views(s: &crate::settings::Settings) -> Vec<EntryView> {
     let on = KeepAliveSettings { on: true, consented: true, ..s.keep_alive.clone() };
@@ -566,7 +768,11 @@ pub fn views(s: &crate::settings::Settings) -> Vec<EntryView> {
 
 /// Starts the supervisor thread (once, at Glim's start): every 2 s it looks
 /// at Settings and its entries. `settings` reads the current settings.
-pub fn start(settings: impl Fn() -> crate::settings::Settings + Send + 'static, alert: impl Fn(crate::settings::Settings, String) + Send + 'static) {
+pub fn start(
+    settings: impl Fn() -> crate::settings::Settings + Send + 'static,
+    alert: impl Fn(crate::settings::Settings, String) + Send + 'static,
+    login_alert: impl Fn(crate::settings::Settings, String) + Send + 'static,
+) {
     {
         let mut sup = SUPERVISOR.lock().unwrap_or_else(|e| e.into_inner());
         if sup.is_some() {
@@ -586,7 +792,18 @@ pub fn start(settings: impl Fn() -> crate::settings::Settings + Send + 'static, 
             for e in events {
                 match e {
                     Event::Started(_) => crate::log::line("keep-alive: started one"),
-                    Event::Exited(_, code) => crate::log::line(format!("keep-alive: one exited (code {code}); restarting with backoff")),
+                    Event::Exited { account, code, output, login, .. } => {
+                        let who = if account.is_empty() { "Claude".to_string() } else { account };
+                        let said = if output.is_empty() { "(no output)".to_string() } else { output.join(" | ") };
+                        crate::log::line(format!("keep-alive: {who} server exited (code {code}); restarting with backoff; last output: {said}"));
+                        if login {
+                            crate::log::line(format!("keep-alive: {who} needs a login: run claude with its config folder once"));
+                        }
+                    }
+                    Event::LoginNeeded(who) => {
+                        crate::log::line(format!("keep-alive: {who} login ping"));
+                        login_alert(s.clone(), who);
+                    }
                     Event::Alert(name) => {
                         crate::log::line("keep-alive: 3 restarts ended within an hour; phone ping");
                         alert(s.clone(), name);
@@ -611,9 +828,11 @@ mod tests {
         kills: RefCell<Vec<Arc<Mutex<Option<i32>>>>>,
         stopped: Arc<Mutex<usize>>,
         refuse: RefCell<bool>,
+        /// What the next started children say before they exit.
+        output: RefCell<Vec<String>>,
     }
 
-    struct FakeChild(Arc<Mutex<Option<i32>>>, Arc<Mutex<usize>>);
+    struct FakeChild(Arc<Mutex<Option<i32>>>, Arc<Mutex<usize>>, Vec<String>);
 
     impl Running for FakeChild {
         fn exited(&mut self) -> Option<i32> {
@@ -621,6 +840,9 @@ mod tests {
         }
         fn stop(&mut self) {
             *self.1.lock().unwrap() += 1;
+        }
+        fn last_output(&self) -> Vec<String> {
+            self.2.clone()
         }
     }
 
@@ -636,7 +858,7 @@ mod tests {
             });
             let k = Arc::new(Mutex::new(None));
             self.kills.borrow_mut().push(k.clone());
-            Ok(Box::new(FakeChild(k, self.stopped.clone())))
+            Ok(Box::new(FakeChild(k, self.stopped.clone(), self.output.borrow().clone())))
         }
     }
 
@@ -852,9 +1074,59 @@ mod tests {
         sup.tick(&want, 1000, &launcher);
         std::thread::sleep(std::time::Duration::from_millis(1500));
         let events = sup.tick(&want, 1002, &launcher);
-        assert_eq!(events, [Event::Exited(folder.to_ascii_lowercase(), 7)]);
+        assert_eq!(events, [Event::Exited { id: folder.to_ascii_lowercase(), account: String::new(), code: 7, output: vec![], login: false }]);
         let v = sup.views(&KeepAliveSettings { folders: vec![folder], ..Default::default() });
         assert_eq!((v[0].state, v[0].last_exit, v[0].at), ("waiting", Some(7), 1032));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_lines_lose_links_ids_escapes_and_length() {
+        let l = clean_output_line("\u{1b}[32mConnected\u{1b}[0m · https://claude.ai/code/session_01Abc?from=cli env_01CN2HShpL8cazPbjL4wYBsg");
+        assert_eq!(l, "Connected · <link> <id>");
+        assert_eq!(clean_output_line("token sk-ant-oat01-xyz and abcdefghijklmnopqrstuvwxyz0123"), "token <id> and <id>");
+        assert_eq!(clean_output_line("Serving C:\\Users\\someone\\local-companion"), "Serving C:\\Users\\someone\\local-companion");
+        assert_eq!(clean_output_line(&"x ".repeat(300)).chars().count(), OUTPUT_LINE_CHARS);
+        assert_eq!(clean_output_line("\u{1b}]0;title\u{7}  \t "), "");
+    }
+
+    #[test]
+    fn an_expired_login_is_told_apart_from_other_exits() {
+        let s = |x: &str| vec![x.to_string()];
+        assert!(asks_for_login(&s("Error: You must be logged in. Please run /login")));
+        assert!(asks_for_login(&s("API Error: 401 {\"type\":\"authentication_error\"}")));
+        assert!(asks_for_login(&s("OAuth token has expired. Please obtain a new token")));
+        assert!(!asks_for_login(&s("Error: another remote control is already serving this folder")));
+        assert!(!asks_for_login(&s("exit 401 lines")), "a bare 401 isn't a login");
+        assert!(!asks_for_login(&[]));
+    }
+
+    #[test]
+    fn an_expired_login_pings_once_a_day_says_so_and_clears_after_a_steady_run() {
+        let f = Fake::default();
+        *f.output.borrow_mut() = vec!["Please run /login".into()];
+        let two = crate::accounts::ClaudeAccount { name: "Claude2".into(), config_dir: r"C:\Users\someone\.claude2".into(), client: String::new() };
+        let want = [Spec::AccountFolder(FOLDER.into(), two)];
+        let mut sup = Supervisor::default();
+        let mut now = 1000;
+        let mut events = Vec::new();
+        for _ in 0..6 {
+            events.extend(sup.tick(&want, now, &f));
+            exit_last(&f, 1);
+            now += 1;
+            events.extend(sup.tick(&want, now, &f));
+            now = sup.views_of(&want)[0].at;
+        }
+        let logins: Vec<_> = events.iter().filter(|e| matches!(e, Event::LoginNeeded(_))).collect();
+        assert_eq!(logins, [&Event::LoginNeeded("Claude2".into())], "one ping, named for the account");
+        assert!(!events.iter().any(|e| matches!(e, Event::Alert(_))), "no 3-restarts ping on top");
+        assert!(events.iter().any(|e| matches!(e, Event::Exited { login: true, code: 1, account, .. } if account == "Claude2")));
+        assert!(sup.views_of(&want)[0].login_needed);
+        // Logged in again: a run that stays up LOGIN_OK_S clears it.
+        *f.output.borrow_mut() = vec![];
+        sup.tick(&want, now, &f);
+        assert!(sup.views_of(&want)[0].login_needed, "not yet: only just started");
+        sup.tick(&want, now + LOGIN_OK_S, &f);
+        assert!(!sup.views_of(&want)[0].login_needed);
     }
 }

@@ -1254,13 +1254,23 @@ fn build_wait_status() -> build_lock::BuildWait {
     build_lock::status()
 }
 
+/// accounts::views, plus whether keep-alive saw the account's login expire
+/// (keepalive.rs, owner 2026-12-12).
+fn account_views(list: &[accounts::ClaudeAccount], home: &std::path::Path) -> Vec<accounts::AccountView> {
+    let mut views = accounts::views(list, home);
+    for (v, a) in views.iter_mut().zip(list) {
+        v.login_expired = keepalive::login_needed(if a.config_dir.is_empty() { "" } else { &a.name });
+    }
+    views
+}
+
 /// Settings → Claude Code & Agents → Accounts: each account's name, config
 /// folder, whether its login file is there (never read) and its cloud client.
 #[tauri::command]
 fn accounts_status(shared: State<Shared>) -> Vec<accounts::AccountView> {
     let saved = shared.settings.lock().unwrap().claude_accounts.clone();
     let home = platform::home_dir();
-    accounts::views(&accounts::list(&saved, &home), &home)
+    account_views(&accounts::list(&saved, &home), &home)
 }
 
 /// Adds an account: a name and its config folder ("" = the default ~/.claude).
@@ -1277,7 +1287,7 @@ fn accounts_add(app: AppHandle, shared: State<Shared>, name: String, folder: Str
     })?;
     update_settings(&app, &shared, |s| s.claude_accounts = list.clone());
     log::line("accounts: account added");
-    Ok(accounts::views(&list, &home))
+    Ok(account_views(&list, &home))
 }
 
 #[tauri::command]
@@ -1291,7 +1301,7 @@ fn accounts_remove(app: AppHandle, shared: State<Shared>, name: String) -> Resul
     }
     update_settings(&app, &shared, |s| s.claude_accounts = list.clone());
     log::line("accounts: account removed");
-    Ok(accounts::views(&list, &home))
+    Ok(account_views(&list, &home))
 }
 
 /// The tray's one click.
@@ -2714,6 +2724,11 @@ pub fn run() {
                     move |settings, project| {
                         tauri::async_runtime::spawn(async move {
                             let _ = phone::notify(&settings, phone::Kind::KeepAlive, "integration_claude", &project).await;
+                        });
+                    },
+                    move |settings, account| {
+                        tauri::async_runtime::spawn(async move {
+                            let _ = phone::notify(&settings, phone::Kind::KeepAliveLogin, "integration_claude", &account).await;
                         });
                     },
                 );
