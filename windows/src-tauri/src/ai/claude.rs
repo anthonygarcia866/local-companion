@@ -321,6 +321,10 @@ pub(super) async fn send(base: &Url, key: &ApiKey, body: &Value) -> Result<Vec<u
     if blocked(body) {
         return Err(Failure::Sensitive);
     }
+    // This key was refused within the hour: nothing leaves the PC (key_rejected.rs).
+    if super::key_rejected::refused_recently(base.as_str(), key.expose()) {
+        return Err(Failure::Api { status: 401, kind: "key_rejected_earlier".into(), retry_after: None });
+    }
     let body = serde_json::to_vec(body).unwrap_or_default();
     let Ok(url) = Url::parse(&net::join(base, "/v1/messages")) else {
         return Err(Failure::Network);
@@ -352,6 +356,7 @@ pub(super) async fn send(base: &Url, key: &ApiKey, body: &Value) -> Result<Vec<u
             .unwrap_or_else(|| "unknown".into());
         // The key was refused: one card on the island, at most hourly.
         if status == 401 {
+            super::key_rejected::remember(base.as_str(), key.expose());
             super::key_rejected::on_401();
         }
         return Err(Failure::Api { status, kind, retry_after });
@@ -535,6 +540,30 @@ mod tests {
         assert!(body.contains("casual and relaxed"), "{body}");
         assert_eq!(Tone::from_id("formal"), Some(Tone::Formal));
         assert_eq!(Tone::from_id("pirate"), None);
+    }
+
+    /// After a real 401, the same key at the same address isn't sent again
+    /// (nothing reaches the server); a different key still is.
+    #[test]
+    fn a_refused_key_is_not_sent_again() {
+        let err = serde_json::to_vec(&json!({"type":"error","error":{"type":"authentication_error","message":"x"}})).unwrap();
+        let (url, got) = serve_capture("401 Unauthorized", "", err);
+        let base = Url::parse(&url).unwrap();
+        let first = block_on(rewrite(&base, &key(), DEFAULT_MODEL, Tone::Grammar, PARAGRAPH));
+        assert_eq!(first.result, Err(Failure::Api { status: 401, kind: "authentication_error".into(), retry_after: None }));
+        assert!(got.recv_timeout(Duration::from_secs(5)).is_ok(), "the first request reached the server");
+        let again = block_on(rewrite(&base, &key(), DEFAULT_MODEL, Tone::Grammar, PARAGRAPH));
+        assert_eq!(again.result, Err(Failure::Api { status: 401, kind: "key_rejected_earlier".into(), retry_after: None }));
+        assert!(again.usage.is_none());
+        assert_eq!(again.result.clone().unwrap_err().code(), "api 401 key_rejected_earlier");
+        assert!(got.recv_timeout(Duration::from_millis(300)).is_err(), "nothing more was sent");
+        let other = {
+            let v = crate::ai::key::MemoryVault::default();
+            crate::ai::key::save(&v, "sk-ant-api03-OTHERKEY-efgh").unwrap();
+            crate::ai::key::load(&v).unwrap().unwrap()
+        };
+        let new_key = block_on(rewrite(&base, &other, DEFAULT_MODEL, Tone::Grammar, PARAGRAPH));
+        assert_ne!(new_key.result, again.result, "a newly saved key is tried, not refused here");
     }
 
     #[test]
