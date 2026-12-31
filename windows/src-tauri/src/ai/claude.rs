@@ -322,7 +322,7 @@ pub(super) async fn send(base: &Url, key: &ApiKey, body: &Value) -> Result<Vec<u
         return Err(Failure::Sensitive);
     }
     // This key was refused within the hour: nothing leaves the PC (key_rejected.rs).
-    if super::key_rejected::refused_recently(base.as_str(), key.expose()) {
+    if super::key_rejected::refused_recently(key.fingerprint(base.as_str())) {
         return Err(Failure::Api { status: 401, kind: "key_rejected_earlier".into(), retry_after: None });
     }
     let body = serde_json::to_vec(body).unwrap_or_default();
@@ -356,7 +356,7 @@ pub(super) async fn send(base: &Url, key: &ApiKey, body: &Value) -> Result<Vec<u
             .unwrap_or_else(|| "unknown".into());
         // The key was refused: one card on the island, at most hourly.
         if status == 401 {
-            super::key_rejected::remember(base.as_str(), key.expose());
+            super::key_rejected::remember(key.fingerprint(base.as_str()));
             super::key_rejected::on_401();
         }
         return Err(Failure::Api { status, kind, retry_after });

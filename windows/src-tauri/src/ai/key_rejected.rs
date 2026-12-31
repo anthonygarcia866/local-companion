@@ -65,15 +65,6 @@ thread_local! {
     static REFUSED: std::cell::RefCell<Refused> = const { std::cell::RefCell::new(None) };
 }
 
-fn fingerprint(base: &str, key: &str) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(base.as_bytes());
-    h.update([0u8]);
-    h.update(key.as_bytes());
-    h.finalize().into()
-}
-
 fn with_refused<T>(f: impl FnOnce(&mut Refused) -> T) -> T {
     #[cfg(not(test))]
     {
@@ -90,15 +81,13 @@ pub fn still_refused(last: Refused, fp: [u8; 32], now: Instant) -> bool {
     last.is_some_and(|(f, t)| f == fp && now.duration_since(t) < QUIET)
 }
 
-/// The API refused this key at this address (a real 401).
-pub fn remember(base: &str, key: &str) {
-    let fp = fingerprint(base, key);
+/// The API refused the key with this fingerprint (`ApiKey::fingerprint`, a real 401).
+pub fn remember(fp: [u8; 32]) {
     with_refused(|r| *r = Some((fp, Instant::now())));
 }
 
-/// This key at this address was refused within the hour: don't send.
-pub fn refused_recently(base: &str, key: &str) -> bool {
-    let fp = fingerprint(base, key);
+/// The key with this fingerprint was refused within the hour: don't send.
+pub fn refused_recently(fp: [u8; 32]) -> bool {
     with_refused(|r| still_refused(*r, fp, Instant::now()))
 }
 
@@ -125,6 +114,7 @@ mod tests {
     #[test]
     fn a_refused_key_waits_an_hour_and_another_key_does_not() {
         let t0 = Instant::now();
+        use crate::ai::key::fingerprint;
         let bad = fingerprint("https://api.anthropic.com/", "sk-old");
         let new = fingerprint("https://api.anthropic.com/", "sk-new");
         assert!(!still_refused(None, bad, t0), "nothing refused yet");
@@ -134,11 +124,11 @@ mod tests {
         assert!(!still_refused(Some((bad, t0)), new, t0 + Duration::from_secs(1)), "a newly saved key is tried at once");
         assert_ne!(fingerprint("http://127.0.0.1:1/", "sk-old"), bad, "the address is part of it");
         // Only a fingerprint is kept, never the key.
-        remember("https://api.anthropic.com/", "sk-old");
+        remember(bad);
         let kept = with_refused(|r| *r).unwrap().0;
         assert_eq!(kept, bad);
-        assert!(refused_recently("https://api.anthropic.com/", "sk-old"));
-        assert!(!refused_recently("https://api.anthropic.com/", "sk-new"));
+        assert!(refused_recently(bad));
+        assert!(!refused_recently(new));
     }
 
     /// claude::send checks the latch before anything is built or sent, and
