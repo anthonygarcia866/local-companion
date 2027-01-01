@@ -37,6 +37,22 @@ impl ApiKey {
     pub fn expose(&self) -> &str {
         &self.0
     }
+
+    /// SHA-256 of (API address, key), for key_rejected's latch: a refused key
+    /// is remembered by this alone, and the key itself never leaves this file.
+    pub fn fingerprint(&self, base: &str) -> [u8; 32] {
+        fingerprint(base, &self.0)
+    }
+}
+
+/// SHA-256 of (API address, NUL, key).
+pub(crate) fn fingerprint(base: &str, key: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(base.as_bytes());
+    h.update([0u8]);
+    h.update(key.as_bytes());
+    h.finalize().into()
 }
 
 impl std::fmt::Debug for ApiKey {
