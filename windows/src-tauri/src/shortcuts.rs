@@ -77,7 +77,7 @@ pub const ACTIONS: &[ActionDef] = &[
     // 1c: opens the island's Rewrite card for the paragraph the caret is in
     // (nothing is sent until a tone is clicked; docs/phase1-plan.md §13). Not
     // Ctrl+Alt+G, the first planned key: Word's "next Editor suggestion", and
-    // held by another app on the owner's machine. See PROJECT_STATUS.md (hotkeys).
+    // held by another app on the owner's machine. See docs/status-archive.md (hotkeys).
     action("rewrite", "Ctrl+Alt+Shift+R", true, true),
     // Glim's own: denies the waiting permission card, from any app (the card's
     // old Y/N hints never worked: Glim doesn't take the keyboard). N for No;
