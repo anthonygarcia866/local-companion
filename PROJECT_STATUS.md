@@ -2,6 +2,17 @@
 
 Repo: `anthonygarcia866/local-companion`. Dev machine location: `C:\Users\antho\local-companion`.
 
+## Now (read this first; updated 2026-12-31)
+This file is ~270 KB: read this section whole, then search the rest (`grep -n`) for what the task needs. Update this section in any PR that changes what it says.
+
+- **Top priority (owner 2026-12-31): Glim overall improvement**, in impact order. Ahead of it only: containing the Muse cloud route (below).
+- **Muse cloud route: launcher ON HOLD.** Tests (a) and (b) passed; containment test (c) FAILED: a Muse cloud session created a private repo under the machine account through `POST /user/repos` (account-scoped writes get past the session's GitHub guard). The local launcher refuses while its hold file exists; only the owner lifts it. Which environment the sessions really ran in is unconfirmed (the web header reads "Cloud", not "Muse"). Details: roadmap entry "Muse cloud route". A daily read-only check of the machine account and fork runs on the PC (a local script outside the repo).
+- **Agent sandbox (#155 plan): building ON HOLD** since 2026-12-01 (per-user firewall rules can't be the network limit). #162 is not to be merged as is.
+- **Live state on the owner's PC:** Remote tasks (the courier) is switched OFF; the keep-alive's Remote Control servers run for both Claude accounts. The relay runs main as of 2026-12-31 (#153's agent-client auth included, checked by behaviour, not by version id).
+- **Claude API key:** the saved key is refused (401) since at least 2026-12-28; live revisions and every AI feature fail until the owner saves a working key. Since #167, a refused key isn't sent again for an hour.
+- **Fixed 2026-12-31:** #167 (refused key not resent), #168 (expired runbook runs end on time; glim.log keeps five old files, ~2 weeks).
+- **Waiting on the owner:** a working Claude key; whether to switch Remote tasks back on; an alert channel for health problems (Pushover isn't renewed); how to close the account-scoped gap before the Muse launcher's hold is lifted.
+
 ## Name
 The app and its mascot are both named **Glim** (decided 2026-10-08). Product name `Glim`, bundle identifier `com.anthonygarcia.glim`, executable `glim.exe`, installers `Glim-Windows-<version>-setup.exe` / `.msi`. The brand artwork is in `docs/brand/` (see below).
 

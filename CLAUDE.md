@@ -1,6 +1,6 @@
 # local-companion — rules for AI coding agents
 
-- Read `CLAUDE.md` and `PROJECT_STATUS.md` at the start of every session.
+- Read `CLAUDE.md` and `PROJECT_STATUS.md` at the start of every session (PROJECT_STATUS.md is large: read its "Now" section whole and search the rest; keep "Now" current in the same PR).
 - Update `PROJECT_STATUS.md` in the same PR as any behavior change, bugfix, or roadmap change.
 - Windows shell: one command at a time, no `&&`; `curl.exe` not `curl`; npm only (no bun, pnpm or yarn).
 - All gh commands target anthonygarcia866/local-companion. Never open PRs, issues, or comments on Louis-CFM/coucou.
