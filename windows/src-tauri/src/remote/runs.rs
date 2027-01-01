@@ -133,6 +133,8 @@ impl Runs {
             run.kind = "interrupted".into();
             run.updated = now;
         }
+        // A run that waited past its end while Glim was stopped is expired at once.
+        r.sweep(now);
         r.save();
         r
     }
@@ -557,6 +559,28 @@ mod tests {
         assert_eq!(r.get(ID).unwrap().state, RunState::Paused);
         assert_eq!(r.get(ID2).unwrap().status(), "failed at step 2 of 4 (interrupted)");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-31: a run paused 2026-11-21 still read "paused" 40 days later.
+    /// Loading sweeps it, and so does the 30 s sweep thread (courier.rs).
+    #[test]
+    fn a_paused_run_past_its_end_is_expired_at_load_and_by_the_sweep_thread() {
+        let dir = std::env::temp_dir().join(format!("glim-runs-expire-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("remote-runs.json");
+        {
+            let mut r = Runs::load(path.clone(), NOW);
+            r.start_with(ID, "a", "account-1", NOW, |_, _, _, _| Ok(seg(2, RemoteEnd::Paused { step: 3 }))).unwrap();
+        }
+        let r = Runs::load(path.clone(), NOW + PAUSE_TTL_S + 1);
+        assert_eq!(r.get(ID).unwrap().state, RunState::Expired);
+        let saved = Runs::load(path.clone(), NOW + PAUSE_TTL_S + 2);
+        assert_eq!(saved.get(ID).unwrap().state, RunState::Expired, "written back to disk");
+        let _ = std::fs::remove_dir_all(&dir);
+        let code = include_str!("courier.rs").replace("\r\n", "\n");
+        let thread = &code[code.find(".name(\"remote-leases\".into())").expect("the sweep thread")..];
+        let thread = &thread[..thread.find("});").unwrap()];
+        assert!(thread.contains("super::lease_sweep(now);") && thread.contains("super::runs::with(|r| r.sweep(now));"), "{thread}");
     }
 
     #[test]

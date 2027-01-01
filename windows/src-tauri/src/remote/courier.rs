@@ -778,9 +778,14 @@ pub fn start(
     super::wake::start();
     // Leases end on time even when nobody sends anything (owner 2026-11-21):
     // each one's summary goes to Remote activity.
+    // Paused runbook runs past their 24 h end `expired` on time too
+    // (2026-12-31: a run paused 2026-11-21 still read "paused" 40 days later,
+    // because runs were only swept when a run command came in).
     let _ = std::thread::Builder::new().name("remote-leases".into()).spawn(|| loop {
         std::thread::sleep(Duration::from_secs(30));
-        super::lease_sweep(super::now_s());
+        let now = super::now_s();
+        super::lease_sweep(now);
+        super::runs::with(|r| r.sweep(now));
     });
     let _ = std::thread::Builder::new().name("remote-courier".into()).spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
