@@ -10248,6 +10248,94 @@
    "pt-BR": "Ativo até {time}.",
    "ru": "Включено до {time}.",
    "id": "Aktif sampai {time}."
+  },
+  "Health": {
+   "zh-Hans": "健康状况",
+   "hi": "स्वास्थ्य",
+   "es": "Estado",
+   "ar": "الحالة",
+   "fr": "État",
+   "bn": "অবস্থা",
+   "pt-BR": "Saúde",
+   "ru": "Состояние",
+   "id": "Kesehatan"
+  },
+  "No problems found.": {
+   "zh-Hans": "未发现问题。",
+   "hi": "कोई समस्या नहीं मिली।",
+   "es": "No se encontraron problemas.",
+   "ar": "لم يُعثر على أي مشكلة.",
+   "fr": "Aucun problème détecté.",
+   "bn": "কোনো সমস্যা পাওয়া যায়নি।",
+   "pt-BR": "Nenhum problema encontrado.",
+   "ru": "Проблем не найдено.",
+   "id": "Tidak ada masalah."
+  },
+  "Since {time}": {
+   "zh-Hans": "自 {time} 起",
+   "hi": "{time} से",
+   "es": "Desde {time}",
+   "ar": "منذ {time}",
+   "fr": "Depuis {time}",
+   "bn": "{time} থেকে",
+   "pt-BR": "Desde {time}",
+   "ru": "С {time}",
+   "id": "Sejak {time}"
+  },
+  "The health checks haven't run on this PC.": {
+   "zh-Hans": "此电脑上尚未运行健康检查。",
+   "hi": "इस पीसी पर स्वास्थ्य जाँच नहीं चली है।",
+   "es": "Las comprobaciones de estado no se han ejecutado en este PC.",
+   "ar": "لم تُشغَّل فحوص الحالة على هذا الكمبيوتر.",
+   "fr": "Les vérifications d'état n'ont pas tourné sur ce PC.",
+   "bn": "এই পিসিতে অবস্থা পরীক্ষা চালানো হয়নি।",
+   "pt-BR": "As verificações de saúde não foram executadas neste PC.",
+   "ru": "Проверки состояния на этом ПК не запускались.",
+   "id": "Pemeriksaan kesehatan belum berjalan di PC ini."
+  },
+  "Last checked {time}.": {
+   "zh-Hans": "上次检查：{time}。",
+   "hi": "पिछली जाँच {time}।",
+   "es": "Última comprobación: {time}.",
+   "ar": "آخر فحص: {time}.",
+   "fr": "Dernière vérification : {time}.",
+   "bn": "শেষ পরীক্ষা {time}।",
+   "pt-BR": "Última verificação: {time}.",
+   "ru": "Последняя проверка: {time}.",
+   "id": "Terakhir diperiksa {time}."
+  },
+  "The health checks stopped: last run {time}.": {
+   "zh-Hans": "健康检查已停止：上次运行 {time}。",
+   "hi": "स्वास्थ्य जाँच रुक गई है: आख़िरी बार {time} को चली।",
+   "es": "Las comprobaciones de estado se detuvieron: última ejecución {time}.",
+   "ar": "توقفت فحوص الحالة: آخر تشغيل {time}.",
+   "fr": "Les vérifications d'état se sont arrêtées : dernier passage {time}.",
+   "bn": "অবস্থা পরীক্ষা বন্ধ হয়ে গেছে: শেষবার চলেছে {time}।",
+   "pt-BR": "As verificações de saúde pararam: última execução {time}.",
+   "ru": "Проверки состояния остановились: последний запуск {time}.",
+   "id": "Pemeriksaan kesehatan berhenti: terakhir berjalan {time}."
+  },
+  "Problems this PC's health checks found, such as a refused Claude key or a stopped keep-alive server. They are also passed on to you in your Claude Code sessions. Glim only reads this list; nothing here is sent anywhere.": {
+   "zh-Hans": "此电脑的健康检查发现的问题，例如 Claude 密钥被拒绝或保持在线服务器停止。它们也会在你的 Claude Code 会话中转告你。Glim 只读取这个列表，这里的内容不会发送到任何地方。",
+   "hi": "इस पीसी की स्वास्थ्य जाँच में मिली समस्याएँ, जैसे Claude कुंजी का अस्वीकार होना या keep-alive सर्वर का रुक जाना। ये आपको आपके Claude Code सत्रों में भी बताई जाती हैं। Glim यह सूची केवल पढ़ता है; यहाँ से कुछ भी कहीं नहीं भेजा जाता।",
+   "es": "Problemas que encontraron las comprobaciones de estado de este PC, como una clave de Claude rechazada o un servidor keep-alive detenido. También se te comunican en tus sesiones de Claude Code. Glim solo lee esta lista; nada de aquí se envía a ningún sitio.",
+   "ar": "مشكلات وجدتها فحوص الحالة على هذا الكمبيوتر، مثل رفض مفتاح Claude أو توقف خادم keep-alive. تُبلَّغ بها أيضًا في جلسات Claude Code. يقرأ Glim هذه القائمة فقط؛ ولا يُرسل شيء منها إلى أي مكان.",
+   "fr": "Les problèmes trouvés par les vérifications d'état de ce PC, comme une clé Claude refusée ou un serveur keep-alive arrêté. Ils vous sont aussi transmis dans vos sessions Claude Code. Glim ne fait que lire cette liste ; rien ici n'est envoyé nulle part.",
+   "bn": "এই পিসির অবস্থা পরীক্ষায় পাওয়া সমস্যা, যেমন Claude কী প্রত্যাখ্যাত হওয়া বা keep-alive সার্ভার বন্ধ হয়ে যাওয়া। এগুলো আপনার Claude Code সেশনেও আপনাকে জানানো হয়। Glim শুধু এই তালিকা পড়ে; এখান থেকে কিছুই কোথাও পাঠানো হয় না।",
+   "pt-BR": "Problemas que as verificações de saúde deste PC encontraram, como uma chave do Claude recusada ou um servidor keep-alive parado. Eles também são repassados a você nas suas sessões do Claude Code. O Glim só lê esta lista; nada daqui é enviado a lugar nenhum.",
+   "ru": "Проблемы, найденные проверками состояния этого ПК, например отклонённый ключ Claude или остановленный сервер keep-alive. О них также сообщается в ваших сеансах Claude Code. Glim только читает этот список; ничего отсюда никуда не отправляется.",
+   "id": "Masalah yang ditemukan pemeriksaan kesehatan PC ini, seperti kunci Claude yang ditolak atau server keep-alive yang berhenti. Masalah ini juga disampaikan kepada Anda di sesi Claude Code. Glim hanya membaca daftar ini; tidak ada yang dikirim ke mana pun."
+  },
+  "Glim: problems on this PC ({count}), see Settings → Health": {
+   "zh-Hans": "Glim：此电脑上的问题（{count}），见 设置 → 健康状况",
+   "hi": "Glim: इस पीसी पर समस्याएँ ({count}), सेटिंग्स → स्वास्थ्य देखें",
+   "es": "Glim: problemas en este PC ({count}), ver Ajustes → Estado",
+   "ar": "Glim: مشكلات على هذا الكمبيوتر ({count})، راجع الإعدادات ← الحالة",
+   "fr": "Glim : problèmes sur ce PC ({count}), voir Réglages → État",
+   "bn": "Glim: এই পিসিতে সমস্যা ({count}), সেটিংস → অবস্থা দেখুন",
+   "pt-BR": "Glim: problemas neste PC ({count}), veja Ajustes → Saúde",
+   "ru": "Glim: проблемы на этом ПК ({count}), см. Настройки → Состояние",
+   "id": "Glim: masalah di PC ini ({count}), lihat Pengaturan → Kesehatan"
   }
  }
 }

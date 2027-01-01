@@ -12,6 +12,7 @@ mod chat;
 mod config_file;
 mod desktop;
 mod files;
+mod health;
 mod hooks;
 mod i18n;
 mod identity;
@@ -1750,6 +1751,12 @@ fn memory_delete(kind: memory::Kind, text: String) -> bool {
     gone
 }
 
+/// Settings → Health: the open problems the PC's health checks found.
+#[tauri::command]
+fn health_read() -> health::Health {
+    health::read()
+}
+
 #[tauri::command]
 fn memory_forget_all() {
     memory::with(|m| {
@@ -2490,6 +2497,7 @@ pub fn run() {
             learn_routine_rename,
             learn_routine_delete,
             memory_list,
+            health_read,
             memory_delete,
             memory_forget_all,
             open_mic_settings,
@@ -2554,6 +2562,9 @@ pub fn run() {
                 autostart::sync(loaded.autostart, false);
             }
             tray::build(&handle)?;
+            if !selftest {
+                health::watch_tray(handle.clone());
+            }
             // A 401 from the Claude API: one card on the island, at most hourly.
             {
                 let h = handle.clone();

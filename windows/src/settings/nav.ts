@@ -18,6 +18,7 @@ export interface NavEntry {
 /** The order of the sidebar, and of the sections on the page. */
 export const NAV: NavEntry[] = [
   { id: "settings-general", label: N_("General") },
+  { id: "settings-health", label: N_("Health") },
   { id: "settings-presence", label: N_("Presence") },
   {
     id: "settings-writing",

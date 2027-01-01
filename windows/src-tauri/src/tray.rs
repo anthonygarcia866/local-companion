@@ -109,15 +109,49 @@ pub fn retitle(app: &AppHandle) {
 /// (paused)", which is all that shows in Hidden mode.
 pub fn show_paused(app: &AppHandle, paused: bool) {
     retitle(app);
+    set_tip(app);
+}
+
+/// The number of open problems the PC's health checks found (health.rs).
+static PROBLEMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Health changed: the tooltip says how many problems are open.
+pub fn show_problems(app: &AppHandle, count: usize) {
+    if PROBLEMS.swap(count, std::sync::atomic::Ordering::Relaxed) != count {
+        set_tip(app);
+    }
+}
+
+fn set_tip(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id("glim") {
-        let tip = if paused { t("Glim (paused)") } else { "Glim".to_string() };
-        let _ = tray.set_tooltip(Some(tip));
+        let problems = PROBLEMS.load(std::sync::atomic::Ordering::Relaxed);
+        let _ = tray.set_tooltip(Some(tooltip(crate::writing::paused(), problems)));
+    }
+}
+
+/// "Glim", "Glim (paused)", and with open problems "Glim: 2 problems on this
+/// PC (Settings → Health)" (paused or not, the problems come first).
+fn tooltip(paused: bool, problems: usize) -> String {
+    if problems > 0 {
+        let n = problems.to_string();
+        crate::i18n::tf("Glim: problems on this PC ({count}), see Settings → Health", &[("count", &n)])
+    } else if paused {
+        t("Glim (paused)")
+    } else {
+        "Glim".to_string()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tooltip_puts_open_problems_first() {
+        assert_eq!(tooltip(false, 0), "Glim");
+        assert_eq!(tooltip(true, 0), "Glim (paused)");
+        assert_eq!(tooltip(true, 2), "Glim: problems on this PC (2), see Settings → Health");
+    }
 
     #[test]
     fn the_pause_item_reads_resume_while_paused() {

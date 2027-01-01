@@ -7,6 +7,19 @@ import type { ResumeCard } from "../views/resume";
 import type { LearnView } from "./learn";
 
 /** What is remembered (memory::Memory). */
+/** Settings → Health (health.rs): open problems from the PC's health checks. */
+export interface HealthAlert {
+  key: string;
+  source: string;
+  text: string;
+  first: number;
+  last: number;
+}
+export interface Health {
+  alerts: HealthAlert[];
+  checked_at: number;
+  checks_running: boolean;
+}
 export interface Memory {
   rules: string[];
   facts: string[];
@@ -287,6 +300,7 @@ export const Bridge = {
   learnRoutineDelete: (name: string) => call<boolean>("learn_routine_delete", { name }),
   // Settings → Memory (Glim learns §3).
   memoryList: () => call<Memory>("memory_list"),
+  healthRead: () => call<Health>("health_read"),
   memoryDelete: (kind: "rule" | "fact", text: string) => call<boolean>("memory_delete", { kind, text }),
   memoryForgetAll: () => call<void>("memory_forget_all"),
   /** Windows' microphone privacy page (a fixed link in Rust). */
