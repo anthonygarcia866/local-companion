@@ -25,6 +25,7 @@ import { calendarSection, reloadCalendars } from "./calendar";
 import { privacySection } from "./privacy";
 import { askSection } from "./ask";
 import { memorySection } from "./memory";
+import { healthSection } from "./health";
 import { secretsSection } from "./secrets";
 import { runbooksSection } from "./runbooks";
 import { remoteSection } from "./remote";
@@ -1051,6 +1052,7 @@ async function render() {
   calendar.id = "settings-calendar";
   const privacy = privacySection({ settings: () => settings, save }, pauseBuiltins);
   privacy.id = "settings-privacy";
+  const health = healthSection();
   const memory = memorySection();
   memory.id = "settings-memory";
   const secrets = secretsSection();
@@ -1069,6 +1071,7 @@ async function render() {
   // In the sidebar's order (settings/nav.ts NAV).
   sections = [
     general,
+    health,
     presence,
     h("div", { class: "settings-group", id: "settings-writing" }, writing, ai),
     ask,
