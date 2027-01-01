@@ -29,7 +29,7 @@ pub const CHAT: [&str; 9] = [
 /// Apps where clicking a fix types it (1b): the owner's test matrix, Notepad,
 /// Word, Outlook classic and Chrome (Gmail). Every other app that is on shows
 /// its suggestions view-only until it has been tested (owner, 2026-10-11):
-/// Edge, new Outlook and the chat apps. The list is in PROJECT_STATUS.
+/// Edge, new Outlook and the chat apps. The list is in docs/status-archive.md (Applying fixes).
 pub const FIXES: [&str; 4] = ["Notepad.exe", "WINWORD.EXE", "OUTLOOK.EXE", "chrome.exe"];
 
 /// Whether fixes may be typed into this app.
